@@ -13,7 +13,7 @@ logcat 로그에서 시나리오별 성능과 이벤트 정보를 추출해 JSON
 | R3 | 로그 간 시간 차이나 로그 안의 값으로 성능과 부가정보를 구한다 | `CollectedScenario`의 계산 메서드, `Pattern`의 named group |
 | R4 | start/end가 같아도 중간 로그에 따라 다른 시나리오가 된다 | `Scenario.mid_events` + `Scenario.when` |
 | R5 | 무관한 로그가 섞여 들어와도 해당 시나리오의 로그만 골라낸다 | 정규식 → `key` (logcat 태그는 선택, 기본은 사용 안 함) |
-| R6 | 진행 중에 start가 다시 들어와도 틀린 값을 내지 않는다 | `key`로 분리, 불가능하면 `ambiguous` |
+| R6 | 진행 중에 start가 다시 들어와도 틀린 값을 내지 않는다 | `key`로 분리. 불가능하면 `Scenario.ends_in_order`에 따라 `ambiguous`로 처리하거나 순서대로 짝지음 |
 | R7 | start가 같은 시나리오들이 각자 수집하고 별도의 결과를 낸다 | 시나리오별로 독립된 구간 |
 | R8 | 시나리오와 metric을 분리한다 | 수집 정의와 별도인 metric 정의 + `measure(metric 정의)` |
 | R9 | 촬영 → 후처리 → 저장처럼 비동기로 이어지는 단계를 연결한다. ID가 다르거나 없는 경우도 표현할 수 있다 | `Flow` + `Link(match=조건 함수들)` |
@@ -106,6 +106,7 @@ classDiagram
         +tuple groups
         +Callable when
         +float timeout_seconds
+        +bool ends_in_order
         +all_mid_events() dict
     }
     class Link {
@@ -204,6 +205,7 @@ class Scenario:
     groups: tuple[EventGroup, ...] = ()
     when: Callable[["CollectedScenario"], bool] | None = None
     timeout_seconds: float = 10.0
+    ends_in_order: bool = False  # 같은 key가 겹칠 때 True면 시작한 순서대로 끝난다고 가정, False면 실패 처리
 
     def all_mid_events(self) -> dict[str, Pattern]:
         grouped_events = {
@@ -354,7 +356,7 @@ from .model import CollectedScenario, Event
 class Engine:
     def __init__(self, scenarios, match_tags=False):
         self.match_tags = match_tags
-        self.open_intervals = {}  # (시나리오 이름, key 값) -> (Scenario, CollectedScenario)
+        self.open_intervals = {}  # (시나리오 이름, key 값) -> (Scenario, 시작한 순서의 CollectedScenario 목록)
         # end가 마지막: 한 줄이 중간 event이면서 end여도 중간 event가 먼저 기록됨
         # shortcut: 모든 줄에 모든 정규식을 검사함, 느리면 match_tags를 켜고 태그별 인덱스로 교체
         self.scenario_patterns = [
@@ -367,10 +369,11 @@ class Engine:
         ]
 
     def tick(self, current_timestamp):
-        for interval_id, (scenario, collected) in list(self.open_intervals.items()):
-            if current_timestamp - collected.start.timestamp > scenario.timeout_seconds:
+        for interval_id, (scenario, unfinished) in list(self.open_intervals.items()):
+            while unfinished and current_timestamp - unfinished[0].start.timestamp > scenario.timeout_seconds:
+                yield from finish(scenario, unfinished.pop(0), "timeout")
+            if not unfinished:
                 del self.open_intervals[interval_id]
-                yield from finish(scenario, collected, "timeout")
 
     def feed(self, log_line):
         yield from self.tick(log_line.timestamp)
@@ -384,28 +387,34 @@ class Engine:
             interval_id = (scenario.name, fields.get(scenario.key))
 
             if event_name == "start":
-                if interval_id in self.open_intervals:
-                    _, collected = self.open_intervals[interval_id]
-                    collected.start_count += 1  # 닫지 않고 겹침만 기록
-                elif scenario.end is None:
+                if scenario.end is None:
                     yield from finish(scenario, CollectedScenario(scenario.name, event), "ok")
-                else:
-                    self.open_intervals[interval_id] = (scenario, CollectedScenario(scenario.name, event))
+                    continue
+                _, unfinished = self.open_intervals.setdefault(interval_id, (scenario, []))
+                for collected in unfinished:
+                    collected.start_count += 1  # 닫지 않고 겹침만 기록
+                if scenario.ends_in_order or not unfinished:
+                    start_count = len(unfinished) + 1
+                    unfinished.append(CollectedScenario(scenario.name, event, start_count=start_count))
             elif interval_id in self.open_intervals:
-                _, collected = self.open_intervals[interval_id]
+                _, unfinished = self.open_intervals[interval_id]
+                collected = unfinished[0]
                 if event_name != "end":
                     collected.mid_events.setdefault(event_name, []).append(event)
                     continue
                 collected.end_count += 1
-                if collected.end_count == collected.start_count:
-                    del self.open_intervals[interval_id]
+                if scenario.ends_in_order or collected.end_count == collected.start_count:
+                    unfinished.pop(0)
+                    if not unfinished:
+                        del self.open_intervals[interval_id]
                     collected.end = event
-                    status = "ok" if collected.start_count == 1 else "ambiguous"
-                    yield from finish(scenario, collected, status)
+                    is_certain = scenario.ends_in_order or collected.start_count == 1
+                    yield from finish(scenario, collected, "ok" if is_certain else "ambiguous")
 
     def close(self):
-        for scenario, collected in self.open_intervals.values():
-            yield from finish(scenario, collected, "incomplete")
+        for scenario, unfinished in self.open_intervals.values():
+            for collected in unfinished:
+                yield from finish(scenario, collected, "incomplete")
 
 
 def run(log_lines, scenarios, match_tags=False):
@@ -434,6 +443,23 @@ def build_groups(scenario, collected):
                 fields_by_split_value[split_value].update(present_fields)
         collected.group_data[group.name] = [group.build(fields) for fields in fields_by_split_value.values()]
 ```
+
+#### 같은 구간이 겹칠 때
+
+`key` 값이 다르면 겹쳐도 각각 측정합니다. `key`가 없거나 값이 같은 구간이 겹치면 어느 end가 어느 start의 것인지 로그만으로 알 수 없으므로, 시나리오마다 처리 방법을 선택합니다.
+
+`start → start → end → end`가 0.1초 간격으로 들어온 경우입니다.
+
+| `ends_in_order` | 가정 | 결과 |
+|---|---|---|
+| `False` (기본) | 없음. 겹치면 실패로 처리 | `ambiguous` 1건, metric 없음 |
+| `True` | 먼저 시작한 것이 먼저 끝남 | `ok` 2건, 각각 200ms |
+
+`True`는 큐에서 하나씩 처리하는 작업처럼 순서가 보장될 때만 사용합니다.
+
+- **겹침 표시:** `ok`라도 `start_count`가 2 이상이면 다른 구간과 겹쳐 가정으로 짝지은 값입니다. 통계에서 따로 볼 수 있습니다.
+- **중간 event:** 겹친 동안의 중간 event는 가장 먼저 시작한 구간에 넣습니다. 두 구간의 중간 로그가 섞여 찍히면 틀릴 수 있습니다.
+- **end 로그가 빠진 경우:** 이후의 짝이 하나씩 밀려 **틀린 값이 `ok`로 나옵니다.** 밀린 구간이 `timeout_seconds`를 넘길 만큼 새 end가 없어야 회복됩니다. 겹침이 계속되면 `start_count`가 계속 2 이상으로 나오므로 의심할 수 있습니다.
 
 ### 4.4 수집과 metric의 분리
 
@@ -1137,6 +1163,8 @@ sequenceDiagram
 
 ### 5.3 구간의 상태
 
+`ends_in_order=False`(기본)일 때의 상태입니다. `True`이면 겹쳐도 `ambiguous`가 되지 않고 각 구간이 따로 닫힙니다.
+
 ```mermaid
 stateDiagram-v2
     state "열림" as opened
@@ -1170,7 +1198,7 @@ stateDiagram-v2
 | 시나리오를 YAML이 아닌 Python으로 정의 | 조건과 계산에 코드가 필요함. 비개발자가 직접 편집해야 한다면 다시 검토 |
 | 한 시나리오 안의 `variants` 대신 독립된 `Scenario` + `when` | 서로 영향 없이 추가하고 삭제할 수 있으며, end가 다른 경우도 표현됨. 한 촬영이 여러 시나리오에 해당할 수 있음 |
 | 조건 없는 기준 시나리오(`capture`) 유지 | 어느 종류로도 분류되지 않은 촬영과 중복 분류를 찾을 수 있음 |
-| 겹치면 추정하지 않고 `ambiguous`로 표시 | 잘못된 값이 `ok`로 통계에 섞이는 것보다 측정을 포기하는 편이 안전함 |
+| 겹치면 기본적으로 추정하지 않고 `ambiguous`로 표시. 순서가 보장되는 시나리오만 `ends_in_order`로 짝지음 | 잘못된 값이 `ok`로 통계에 섞이는 것보다 측정을 포기하는 편이 안전함 |
 | 실패한 구간도 결과로 남김 | 실패가 빠지면 성능 통계가 실제보다 좋아 보임 |
 | 수집과 metric을 완전히 분리 | 수집 결과는 사실이고 metric은 해석이라 바뀌는 시점이 다름. 시나리오를 고치지 않고 metric을 추가하거나 다시 계산할 수 있음 |
 | 실시간 처리를 ReactiveX가 아닌 제너레이터로 구성 | 구간 구분과 연결 규칙은 어차피 직접 작성해야 하고, 로그의 시각만 기준으로 삼아 저장된 로그와 같은 결과를 냄. 여러 기기의 로그를 합치거나 구독하는 화면이 여러 개가 되면 다시 검토 |
