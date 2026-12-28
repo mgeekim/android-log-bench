@@ -11,14 +11,14 @@ logcat 로그에서 시나리오별 성능과 이벤트 정보를 추출해 JSON
 | R1 | 시작과 끝 로그 사이의 구간을 하나의 시나리오로 수집한다 | `Scenario(start, end)` |
 | R2 | 구간 없이 로그 한 줄만으로도 하나의 정보가 된다 | `end=None`인 `Scenario` |
 | R3 | 로그 간 시간 차이나 로그 안의 값으로 성능과 부가정보를 구한다 | metric 함수, `Pattern`의 named group |
-| R4 | start/end가 같아도 중간 로그에 따라 다른 시나리오가 된다 | `Scenario.marks` + `Scenario.when` |
-| R5 | 무관한 로그가 섞여 들어와도 해당 시나리오의 로그만 골라낸다 | 태그 조회 → 정규식 → `key` |
+| R4 | start/end가 같아도 중간 로그에 따라 다른 시나리오가 된다 | `Scenario.mid_events` + `Scenario.when` |
+| R5 | 무관한 로그가 섞여 들어와도 해당 시나리오의 로그만 골라낸다 | 정규식 → `key` (logcat 태그는 선택, 기본은 사용 안 함) |
 | R6 | 진행 중에 start가 다시 들어와도 틀린 값을 내지 않는다 | `key`로 분리, 불가능하면 `ambiguous` |
 | R7 | start가 같은 시나리오들이 각자 수집하고 별도의 결과를 낸다 | 시나리오별로 독립된 구간 |
 | R8 | 시나리오와 metric을 분리한다 | `metrics: dict[이름, 함수]` |
-| R9 | 촬영 → 후처리 → 저장처럼 비동기로 이어지는 단계를 ID로 연결한다 | `Flow` + `Link` |
-| R10 | 중간 로그들을 하나의 데이터로 묶고 다른 곳에서 재사용한다 | `Group` |
-| R11 | 출력 형태가 여러 가지일 수 있다 | `Record`/`FlowRecord`만 입력받는 출력 함수 |
+| R9 | 촬영 → 후처리 → 저장처럼 비동기로 이어지는 단계를 연결한다. ID가 다르거나 없는 경우도 표현할 수 있다 | `Flow` + `Link(match=조건 함수들)` |
+| R10 | 중간 로그들을 하나의 데이터로 묶고 다른 곳에서 재사용한다 | `EventGroup` |
+| R11 | 출력 형태가 여러 가지일 수 있다 | `ScenarioRecord`/`FlowRecord`만 입력받는 출력 함수 |
 | R12 | 시나리오 확장과 유지보수가 쉬워야 한다 | 정의와 엔진 분리, 새 시나리오는 정의만 추가 |
 
 ## 2. 전체 구조
@@ -27,11 +27,11 @@ logcat 로그에서 시나리오별 성능과 이벤트 정보를 추출해 JSON
 flowchart LR
     LOG[logcat 텍스트] --> P["logcat.py<br/>parse"]
     P -->|LogLine| E["engine.py<br/>run"]
-    DEF["scenarios/*.py<br/>Scenario, Group, Flow 정의"] -.-> E
+    DEF["scenarios/*.py<br/>Scenario, EventGroup, Flow 정의"] -.-> E
     DEF -.-> J
     M["metrics.py<br/>계산 함수"] -.-> DEF
-    E -->|Record| J["flow.py<br/>join"]
-    E -->|Record| O["outputs.py"]
+    E -->|ScenarioRecord| J["flow.py<br/>join"]
+    E -->|ScenarioRecord| O["outputs.py"]
     J -->|FlowRecord| O
     O --> X[JSON / 엑셀 / 대시보드]
 ```
@@ -39,17 +39,18 @@ flowchart LR
 | 요소 | 책임 |
 |---|---|
 | `Pattern` | 로그 한 줄에서 값 추출 |
-| `Group` | 여러 줄을 의미 있는 데이터 하나로 조립 |
+| `Event` | `Pattern`에 일치한 로그 한 줄의 시각과 추출한 값 |
+| `EventGroup` | 여러 줄을 의미 있는 데이터 하나로 조립 |
 | `Scenario` | 한 단계의 시작부터 끝까지 수집 |
-| `Flow` | 비동기 단계들을 ID로 연결 |
+| `Flow` | 비동기 단계들을 `Link` 조건으로 연결 |
 | metric 함수 | 수집 결과로 값 하나를 계산 |
 
 ```
 android_log_bench/
   logcat.py            # 텍스트 → LogLine
-  model.py             # Pattern, Group, Scenario, Flow, Record 등
-  engine.py            # LogLine + Scenario → Record
-  flow.py              # Record + Flow → FlowRecord
+  model.py             # Pattern, EventGroup, Scenario, Flow, ScenarioRecord 등
+  engine.py            # LogLine + Scenario → ScenarioRecord
+  flow.py              # ScenarioRecord + Flow → FlowRecord
   metrics.py           # 재사용 계산 함수
   outputs.py           # 결과 → JSON 등
   scenarios/camera.py  # 카메라 정의
@@ -61,44 +62,44 @@ android_log_bench/
 |---|---|
 | 새 시나리오나 단계 | `scenarios/`에 정의 추가 |
 | 로그 문구 변경 | 해당 `Pattern` |
+| 새 연결 조건 | `flow.py`에 조건 함수 추가, 한 번만 쓰면 정의 안에 직접 작성 |
 | 새 계산 방식 | `metrics.py`에 함수 추가 |
 | 새 출력 형태 | `outputs.py`에 함수 추가 |
 | logcat 포맷 변경 | `logcat.py` |
 
 ## 3. 클래스 다이어그램
 
-위쪽은 사람이 작성하는 **정의**이고, `Record`와 `FlowRecord`는 실행할 때 만들어지는 **결과**입니다.
+위쪽은 사람이 작성하는 **정의**이고, `ScenarioRecord`와 `FlowRecord`는 실행할 때 만들어지는 **결과**입니다.
 
 ```mermaid
 classDiagram
     class Pattern {
-        +str tag
+        +tuple logcat_tags
         +str regex
         +search(msg) dict
     }
-    class Group {
+    class EventGroup {
         +str name
-        +dict marks
+        +dict mid_events
         +Callable build
-        +str by
+        +str split_by
     }
     class Scenario {
         +str name
         +Pattern start
         +Pattern end
         +str key
-        +dict marks
+        +dict mid_events
         +tuple groups
         +Callable when
         +dict metrics
         +float timeout_s
-        +all_marks() dict
+        +all_mid_events() dict
     }
     class Link {
         +str src
         +str dst
-        +str on
-        +float within_s
+        +tuple match
     }
     class Flow {
         +str name
@@ -115,19 +116,19 @@ classDiagram
         +str tag
         +str msg
     }
-    class Mark {
+    class Event {
         +float ts
         +dict fields
     }
-    class Record {
+    class ScenarioRecord {
         +str scenario
         +str status
-        +Mark start
-        +Mark end
-        +int starts
-        +int ends
-        +dict marks
-        +dict data
+        +Event start
+        +Event end
+        +int start_count
+        +int end_count
+        +dict mid_events
+        +dict group_data
         +dict metrics
     }
     class FlowRecord {
@@ -137,16 +138,16 @@ classDiagram
         +dict metrics
     }
 
-    Scenario *-- "1..*" Pattern : start, end, marks
-    Scenario o-- "0..*" Group : 재사용
-    Group *-- "1..*" Pattern : marks
+    Scenario *-- "1..*" Pattern : start, end, mid_events
+    Scenario o-- "0..*" EventGroup : 재사용
+    EventGroup *-- "1..*" Pattern : mid_events
     Flow *-- "1..*" Link
     Link ..> Scenario : 이름으로 참조
-    Record *-- "1..*" Mark
-    FlowRecord o-- "1..*" Record : 단계별 참조
-    Scenario ..> Record : engine.run
+    ScenarioRecord *-- "1..*" Event
+    FlowRecord o-- "1..*" ScenarioRecord : 단계별 참조
+    Scenario ..> ScenarioRecord : engine.run
     Flow ..> FlowRecord : flow.join
-    LogLine ..> Mark : Pattern 일치 시
+    LogLine ..> Event : Pattern 일치 시
 ```
 
 ## 4. 코드 표현
@@ -162,7 +163,7 @@ from dataclasses import dataclass, field
 
 @dataclass(frozen=True)
 class Pattern:
-    tag: str
+    logcat_tags: tuple[str, ...]  # 기본은 기록용이며 run(match_tags=True)일 때만 매칭에 사용
     regex: str
 
     def search(self, msg: str) -> dict[str, str] | None:
@@ -171,11 +172,11 @@ class Pattern:
 
 
 @dataclass(frozen=True)
-class Group:
+class EventGroup:
     name: str
-    marks: dict[str, Pattern]
+    mid_events: dict[str, Pattern]
     build: Callable[[dict[str, str]], object]
-    by: str | None = None  # 구간 안에서 여러 개로 나눌 필드 (예: frame)
+    split_by: str | None = None  # 구간 안에서 여러 개로 나눌 필드 (예: frame)
 
 
 @dataclass(frozen=True)
@@ -184,23 +185,22 @@ class Scenario:
     start: Pattern
     end: Pattern | None = None  # None이면 단일 로그 이벤트
     key: str | None = None  # 겹치는 구간을 구분할 필드
-    marks: dict[str, Pattern] = field(default_factory=dict)
-    groups: tuple[Group, ...] = ()
-    when: Callable[["Record"], bool] | None = None
-    metrics: dict[str, Callable[["Record"], object]] = field(default_factory=dict)
+    mid_events: dict[str, Pattern] = field(default_factory=dict)  # 수집할 중간 로그
+    groups: tuple[EventGroup, ...] = ()
+    when: Callable[["ScenarioRecord"], bool] | None = None
+    metrics: dict[str, Callable[["ScenarioRecord"], object]] = field(default_factory=dict)
     timeout_s: float = 10.0
 
-    def all_marks(self) -> dict[str, Pattern]:
-        grouped = {f"{g.name}.{n}": p for g in self.groups for n, p in g.marks.items()}
-        return self.marks | grouped
+    def all_mid_events(self) -> dict[str, Pattern]:
+        grouped = {f"{g.name}.{n}": p for g in self.groups for n, p in g.mid_events.items()}
+        return self.mid_events | grouped
 
 
 @dataclass(frozen=True)
 class Link:
     src: str
     dst: str
-    on: str  # 두 단계에 공통으로 나타나는 ID 필드
-    within_s: float
+    match: tuple[Callable[["ScenarioRecord", "ScenarioRecord"], bool], ...]  # (src, dst)를 받는 조건, 모두 참이면 연결
 
 
 @dataclass(frozen=True)
@@ -213,28 +213,28 @@ class Flow:
 
 
 @dataclass(frozen=True)
-class Mark:
+class Event:  # Pattern에 일치한 로그 한 줄
     ts: float
     fields: dict[str, str]
 
 
 @dataclass
-class Record:
+class ScenarioRecord:
     scenario: str
-    start: Mark
-    end: Mark | None = None
+    start: Event
+    end: Event | None = None
     status: str = "open"  # ok | timeout | incomplete | ambiguous
-    starts: int = 1
-    ends: int = 0
-    marks: dict[str, list[Mark]] = field(default_factory=dict)
-    data: dict[str, list] = field(default_factory=dict)
+    start_count: int = 1
+    end_count: int = 0
+    mid_events: dict[str, list[Event]] = field(default_factory=dict)  # 수집된 중간 로그
+    group_data: dict[str, list] = field(default_factory=dict)  # EventGroup별 조립 결과
     metrics: dict[str, object] = field(default_factory=dict)
 
 
 @dataclass
 class FlowRecord:
     flow: str
-    stages: dict[str, list[Record]]
+    stages: dict[str, list[ScenarioRecord]]
     missing: list[str]
     metrics: dict[str, object] = field(default_factory=dict)
 ```
@@ -274,52 +274,58 @@ def parse(lines):
 
 로그를 한 번만 읽으며 `(시나리오 이름, key 값)`마다 열린 구간을 따로 관리합니다. "병렬 수집"은 논리적인 의미이며 스레드를 쓰지 않습니다.
 
+`Pattern.logcat_tags`는 기본적으로 매칭에 쓰지 않습니다. 같은 로그로 `match_tags`를 끄고 켠 결과를 비교해, 켜도 빠지는 로그가 없는지 확인한 뒤 사용 여부를 정합니다.
+
 ```python
 # engine.py
 from collections import defaultdict
 
-from .model import Mark, Record
+from .model import Event, ScenarioRecord
 
 
-def run(lines, scenarios):
-    by_tag = defaultdict(list)
-    for sc in scenarios:
-        # end가 마지막: 한 줄이 mark이면서 end여도 mark가 먼저 기록됨
-        for role, pat in [("start", sc.start), *sc.all_marks().items(), ("end", sc.end)]:
-            if pat:
-                by_tag[pat.tag].append((sc, role, pat))
+def run(lines, scenarios, match_tags=False):
+    # end가 마지막: 한 줄이 중간 event이면서 end여도 중간 event가 먼저 기록됨
+    # shortcut: 모든 줄에 모든 정규식을 검사함, 느리면 match_tags를 켜고 태그별 인덱스로 교체
+    patterns = [
+        (sc, role, pat)
+        for sc in scenarios
+        for role, pat in [("start", sc.start), *sc.all_mid_events().items(), ("end", sc.end)]
+        if pat
+    ]
 
-    opened = {}  # (시나리오 이름, key 값) -> (Scenario, Record)
+    opened = {}  # (시나리오 이름, key 값) -> (Scenario, ScenarioRecord)
     for line in lines:
         for slot, (sc, rec) in list(opened.items()):
             if line.ts - rec.start.ts > sc.timeout_s:
                 del opened[slot]
                 yield from finish(sc, rec, "timeout")
 
-        for sc, role, pat in by_tag.get(line.tag, ()):
+        for sc, role, pat in patterns:
+            if match_tags and line.tag not in pat.logcat_tags:
+                continue
             fields = pat.search(line.msg)
             if fields is None:
                 continue
-            mark = Mark(line.ts, fields)
+            event = Event(line.ts, fields)
             slot = (sc.name, fields.get(sc.key))
 
             if role == "start":
                 if slot in opened:
-                    opened[slot][1].starts += 1  # 닫지 않고 겹침만 기록
+                    opened[slot][1].start_count += 1  # 닫지 않고 겹침만 기록
                 elif sc.end is None:
-                    yield from finish(sc, Record(sc.name, mark), "ok")
+                    yield from finish(sc, ScenarioRecord(sc.name, event), "ok")
                 else:
-                    opened[slot] = (sc, Record(sc.name, mark))
+                    opened[slot] = (sc, ScenarioRecord(sc.name, event))
             elif slot in opened:
                 rec = opened[slot][1]
                 if role != "end":
-                    rec.marks.setdefault(role, []).append(mark)
+                    rec.mid_events.setdefault(role, []).append(event)
                     continue
-                rec.ends += 1
-                if rec.ends == rec.starts:
+                rec.end_count += 1
+                if rec.end_count == rec.start_count:
                     del opened[slot]
-                    rec.end = mark
-                    yield from finish(sc, rec, "ok" if rec.starts == 1 else "ambiguous")
+                    rec.end = event
+                    yield from finish(sc, rec, "ok" if rec.start_count == 1 else "ambiguous")
 
     for sc, rec in opened.values():
         yield from finish(sc, rec, "incomplete")
@@ -339,23 +345,23 @@ def finish(sc, rec, status):
 def build_groups(sc, rec):
     for g in sc.groups:
         buckets = defaultdict(dict)
-        for name in g.marks:
-            for m in rec.marks.get(f"{g.name}.{name}", []):
-                buckets[m.fields.get(g.by)].update({k: v for k, v in m.fields.items() if v is not None})
-        rec.data[g.name] = [g.build(f) for f in buckets.values()]
+        for name in g.mid_events:
+            for e in rec.mid_events.get(f"{g.name}.{name}", []):
+                buckets[e.fields.get(g.split_by)].update({k: v for k, v in e.fields.items() if v is not None})
+        rec.group_data[g.name] = [g.build(f) for f in buckets.values()]
 ```
 
 ### 4.4 metric 함수
 
-`Record`만 입력받으며 엔진과 로그 형식을 알지 못합니다. 필요한 로그가 없으면 `None`을 반환하므로 나머지 metric에는 영향을 주지 않습니다.
+`ScenarioRecord`만 입력받으며 엔진과 로그 형식을 알지 못합니다. 필요한 로그가 없으면 `None`을 반환하므로 나머지 metric에는 영향을 주지 않습니다.
 
 ```python
 # metrics.py
 def at(r, name):
     if name in ("start", "end"):
-        mark = getattr(r, name)
-        return mark.ts if mark else None
-    return r.marks[name][0].ts if name in r.marks else None
+        event = getattr(r, name)
+        return event.ts if event else None
+    return r.mid_events[name][0].ts if name in r.mid_events else None
 
 
 def elapsed_ms(a, b):
@@ -365,17 +371,27 @@ def elapsed_ms(a, b):
     return calc
 
 
-def value(mark, field, cast=float):
-    return lambda r: cast(r.marks[mark][0].fields[field]) if mark in r.marks else None
+def value(event, field, cast=float):
+    return lambda r: cast(r.mid_events[event][0].fields[field]) if event in r.mid_events else None
 
 
-def count(mark):
-    return lambda r: len(r.marks.get(mark, []))
+def count(event):
+    return lambda r: len(r.mid_events.get(event, []))
 ```
 
 ### 4.5 단계 연결
 
-단계마다 ID가 달라도, **두 ID가 함께 찍히는 인계 로그**가 있으면 이을 수 있습니다.
+`Link`는 `src`와 `dst`의 `ScenarioRecord` 한 쌍을 받아 참/거짓을 돌려주는 조건들을 갖고, **모두 참이면** 연결합니다. 엔진은 ID나 시간의 의미를 알지 못하므로 새 연결 방식은 조건 함수만 추가하면 됩니다.
+
+| 연결 상황 | `match` |
+|---|---|
+| 같은 ID가 양쪽에 찍힘 | `(same_id("request_id"), starts_within(10))` |
+| 같은 값이지만 필드 이름이 다름 | `(same_id("request_id", "job_id"), starts_within(10))` |
+| 여러 ID가 모두 같아야 함 | `(same_id("camera_id"), same_id("request_id"))` |
+| ID 없이 시간으로 추정 | `(starts_within(0.5),)` |
+| 그 밖의 조건 | `(lambda s, d: ...,)` |
+
+단계마다 ID가 달라도 **두 ID를 잇는 단서**가 로그 어딘가에 있으면 연결할 수 있습니다. 구체적인 방법은 아래 [연결 단서의 위치](#연결-단서의-위치)에 있습니다. 한 단계에서 여러 단계로 갈라지거나, 여러 `Link`가 같은 `dst`로 모여도 됩니다.
 
 ```python
 # flow.py
@@ -385,8 +401,16 @@ from .model import FlowRecord
 
 
 def ids(rec, name):
-    marks = [rec.start, *(m for ms in rec.marks.values() for m in ms), rec.end]
-    return {m.fields[name] for m in marks if m and m.fields.get(name) is not None}
+    events = [rec.start, *(e for es in rec.mid_events.values() for e in es), rec.end]
+    return {e.fields[name] for e in events if e and e.fields.get(name) is not None}
+
+
+def same_id(src_field, dst_field=None):
+    return lambda s, d: bool(ids(s, src_field) & ids(d, dst_field or src_field))
+
+
+def starts_within(seconds):
+    return lambda s, d: 0 <= d.start.ts - s.start.ts <= seconds
 
 
 def join(flow, records):
@@ -394,16 +418,14 @@ def join(flow, records):
     for r in records:
         by_name[r.scenario].append(r)
 
-    # shortcut: 모든 후보를 비교함, 로그가 커져 느려지면 ID별 인덱스로 교체
+    # shortcut: 모든 후보를 비교함, 로그가 커져 느려지면 시간순 정렬로 후보를 줄임
     for root in by_name[flow.root]:
         stages = {flow.root: [root]}
         for ln in flow.links:
-            stages[ln.dst] = [
+            found = stages.setdefault(ln.dst, [])
+            found += [
                 d for d in by_name[ln.dst]
-                if any(
-                    ids(s, ln.on) & ids(d, ln.on) and 0 <= d.start.ts - s.start.ts <= ln.within_s
-                    for s in stages[ln.src]
-                )
+                if d not in found and any(all(ok(s, d) for ok in ln.match) for s in stages[ln.src])
             ]
         fr = FlowRecord(flow.name, stages, [name for name, recs in stages.items() if not recs])
         if flow.when and not flow.when(fr):
@@ -413,16 +435,123 @@ def join(flow, records):
         yield fr
 ```
 
+#### 연결 과정
+
+연결은 로그를 읽는 중이 아니라 **모든 `ScenarioRecord`가 만들어진 뒤** 수행합니다. 다음 가상 로그로 과정을 따라가 봅니다. 시나리오 `a`, `a_to_b`, `b`는 아래 [연결 단서의 위치](#연결-단서의-위치)의 예시와 같습니다.
+
+```text
+1.000  1  1 I X: A begin a=1
+1.200  1  1 I Y: map a=1 -> b=11
+1.300  1  1 I X: A end a=1
+1.400  1  1 I Z: B begin b=11
+1.500  1  1 I Z: B begin b=12
+1.900  1  1 I Z: B end b=11
+```
+
+**1단계: 로그 → `ScenarioRecord` (`engine.run`).** 각 시나리오가 서로를 모른 채 따로 수집합니다.
+
+| `ScenarioRecord` | start | 가진 ID | 상태 |
+|---|---|---|---|
+| `a` | 1.0 | `a_id={1}` | `ok` |
+| `a_to_b` | 1.2 | `a_id={1}`, `b_id={11}` | `ok` |
+| `b` ① | 1.4 | `b_id={11}` | `ok` |
+| `b` ② | 1.5 | `b_id={12}` | `incomplete` |
+
+"가진 ID"는 `ids()`가 start, end, 중간 event(`EventGroup` 포함)에서 모은 값의 집합입니다. 그래서 단서가 구간의 어느 줄에 있든 연결 방법은 같습니다.
+
+**2단계: `ScenarioRecord` → `FlowRecord` (`flow.join`).** `root`의 `ScenarioRecord`마다 `FlowRecord`를 하나 만들고 `links`를 선언 순서대로 처리합니다.
+
+```python
+Flow("example", root="a", links=(
+    Link("a", "a_to_b", match=(same_id("a_id"), starts_within(10))),
+    Link("a_to_b", "b", match=(same_id("b_id"), starts_within(10))),
+))
+```
+
+| 순서 | 비교 | `same_id` | `starts_within(10)` | 결과 |
+|---|---|---|---|---|
+| 시작 | - | - | - | `a`를 담음 |
+| 첫 번째 `Link` | `a` ↔ `a_to_b` | `{1}∩{1}` 있음 | 0.2초 | 연결 |
+| 두 번째 `Link` | `a_to_b` ↔ `b` ① | `{11}∩{11}` 있음 | 0.2초 | 연결 |
+| 두 번째 `Link` | `a_to_b` ↔ `b` ② | `{11}∩{12}` 없음 | - | 제외 |
+
+```mermaid
+flowchart LR
+    A["a<br/>a_id=1"] -->|a_id 일치| M["a_to_b<br/>a_id=1, b_id=11"]
+    M -->|b_id 일치| B1["b ①<br/>b_id=11"]
+    M -.->|b_id 불일치| B2["b ②<br/>b_id=12"]
+```
+
+두 번째 `Link`는 **앞에서 연결된 `a_to_b`만** 출발점으로 삼습니다. `a`와 `b`에 공통 ID가 없어도 이어지는 이유입니다.
+
+#### 연결 조건
+
+- **`same_id("x")`:** 양쪽 `x` 값의 집합에 공통 값이 있으면 참입니다. 필드 이름이 다르면 `same_id("x", "y")`로 씁니다.
+- **`starts_within(10)`:** 뒤 단계의 start가 앞 단계의 **start**로부터 0~10초 안이면 참입니다. ID가 재사용될 때 먼 시점의 작업과 연결되는 것을 막습니다. 앞 단계의 start보다 먼저 찍힌 로그는 연결되지 않습니다.
+- **직접 작성:** `(앞 ScenarioRecord, 뒤 ScenarioRecord) → bool` 함수면 됩니다. 예를 들어 앞 단계가 끝난 뒤 시작한 것만 연결하려면 `lambda s, d: s.end is not None and d.start.ts >= s.end.ts`로 씁니다.
+
+#### 연결 결과
+
+| 상황 | 결과 |
+|---|---|
+| 맞는 후보가 여러 개 | 하나를 고르지 않고 모두 `stages`의 리스트에 담음 |
+| 맞는 후보가 없음 | 빈 리스트가 되고 `missing`에 기록. 그 단계를 거쳐야 하는 뒤 단계도 함께 빠짐 |
+| 연결된 단계 중 `ok`가 아닌 것이 있음 | 연결은 유지하고 그 `FlowRecord`의 metric은 계산하지 않음 |
+
+#### 연결 단서의 위치
+
+`model.py`, `engine.py`, `flow.py`는 특정 시나리오나 ID 이름을 알지 못합니다. 이름은 정의에서만 정하므로 아래 방법은 어떤 단계 사이에도 쓸 수 있습니다.
+
+| 단서의 위치 | 표현 방법 |
+|---|---|
+| 두 ID를 잇는 **별도 로그** | 그 로그를 단일 로그 `Scenario`로 만들고 `Flow`의 중간 단계로 넣음 |
+| 다음 단계의 **start/end 로그 안** | 해당 정규식에서 두 ID를 모두 추출 |
+| 다음 단계의 **중간 로그 안** | 그 단계의 `mid_events`에 추가. 구간을 찾을 `key`도 같은 줄에 있어야 함 |
+| ID가 아닌 값 (파일명, 크기 등) | 값을 named group으로 추출해 `same_id`로 비교, 변환이 필요하면 조건 함수를 직접 작성 |
+
+```python
+# 연결 예시: 이름과 로그 문구는 모두 가상
+A = Scenario("a", Pattern(("X",), r"A begin a=(?P<a_id>\d+)"), Pattern(("X",), r"A end a=(?P<a_id>\d+)"), key="a_id")
+D = Scenario("d", Pattern(("X",), r"D begin a=(?P<a_id>\d+)"), Pattern(("X",), r"D end a=(?P<a_id>\d+)"), key="a_id")
+
+# 별도 로그: a_id와 b_id를 잇는 한 줄
+A_TO_B = Scenario("a_to_b", Pattern(("Y",), r"map a=(?P<a_id>\d+) -> b=(?P<b_id>\d+)"))
+B = Scenario("b", Pattern(("Z",), r"B begin b=(?P<b_id>\d+)"), Pattern(("Z",), r"B end b=(?P<b_id>\d+)"), key="b_id")
+
+# 중간 로그 안의 단서: c 구간의 mid_events에서 b_id를 추출
+C = Scenario(
+    "c", Pattern(("Z",), r"C begin c=(?P<c_id>\d+)"), Pattern(("Z",), r"C end c=(?P<c_id>\d+)"), key="c_id",
+    mid_events={"origin": Pattern(("Z",), r"C input c=(?P<c_id>\d+) from=(?P<b_id>\d+)")},
+)
+
+# 공통 뒷부분은 한 번만 정의하고, 시작 단계가 다른 Flow에서 재사용
+TAIL = (
+    Link("a_to_b", "b", match=(same_id("b_id"), starts_within(10))),
+    Link("b", "c", match=(same_id("b_id"), starts_within(10))),
+)
+FLOW_A = Flow("flow_a", root="a", links=(Link("a", "a_to_b", match=(same_id("a_id"), starts_within(10))), *TAIL))
+FLOW_D = Flow("flow_d", root="d", links=(Link("d", "a_to_b", match=(same_id("a_id"), starts_within(10))), *TAIL))
+```
+
+별도 로그가 중간 단계로 남으므로, 연결이 끊기면 `missing`을 보고 연결 로그가 없는지(`a_to_b`부터 빠짐) 다음 단계가 없는지(`b`부터 빠짐) 구분할 수 있습니다.
+
+#### 연결을 정의할 때 주의할 점
+
+- **순서:** `links`는 앞 단계부터 적습니다. 아직 나오지 않은 단계를 `src`로 쓰면 `KeyError`가 발생합니다.
+- **`dst` 이름 오타:** 오류 없이 항상 `missing`이 됩니다. 연결할 `Scenario`를 `SCENARIOS`에서 빠뜨려도 마찬가지입니다.
+- **너무 넓은 단서:** 카메라 번호처럼 여러 작업이 공유하는 값만으로 연결하면 무관한 작업까지 모두 연결됩니다. 작업마다 고유한 값을 씁니다.
+
 ### 4.6 카메라 정의 예시
 
-새 시나리오를 추가할 때 작성하는 부분입니다.
+새 시나리오를 추가할 때 작성하는 부분입니다. `request_id`와 `ppp_id`는 설명용으로 지은 이름이며 실제 로그에는 없습니다.
 
 ```python
 # scenarios/camera.py
 from dataclasses import dataclass
 
+from ..flow import same_id, starts_within
 from ..metrics import count, elapsed_ms
-from ..model import Flow, Group, Link, Pattern, Scenario
+from ..model import Flow, EventGroup, Link, Pattern, Scenario
 
 
 @dataclass(frozen=True)
@@ -438,19 +567,19 @@ def to_metadata(f):
     return ImageMetadata(num("frame"), num("iso"), num("exposure_us"), num("width"))
 
 
-IMAGE_METADATA = Group(
+IMAGE_METADATA = EventGroup(
     "image_metadata",
-    marks={
-        "sensor": Pattern("CameraHal", r"req=(?P<request_id>\d+) frame=(?P<frame>\d+) iso=(?P<iso>\d+) exp=(?P<exposure_us>\d+)"),
-        "size": Pattern("ImageReader", r"req=(?P<request_id>\d+) frame=(?P<frame>\d+) w=(?P<width>\d+)"),
+    mid_events={
+        "sensor": Pattern(("CameraHal",), r"req=(?P<request_id>\d+) frame=(?P<frame>\d+) iso=(?P<iso>\d+) exp=(?P<exposure_us>\d+)"),
+        "size": Pattern(("ImageReader",), r"req=(?P<request_id>\d+) frame=(?P<frame>\d+) w=(?P<width>\d+)"),
     },
     build=to_metadata,
-    by="frame",
+    split_by="frame",
 )
 
-START = Pattern("CameraApp", r"shutter clicked req=(?P<request_id>\d+)")
-END = Pattern("CameraApp", r"capture done req=(?P<request_id>\d+)")
-HDR = Pattern("HdrEngine", r"hdr merge req=(?P<request_id>\d+)")
+START = Pattern(("CameraApp",), r"shutter clicked req=(?P<request_id>\d+)")
+END = Pattern(("CameraApp",), r"capture done req=(?P<request_id>\d+)")
+HDR = Pattern(("HdrEngine",), r"hdr merge req=(?P<request_id>\d+)")
 COMMON = {"total_ms": elapsed_ms("start", "end"), "frame_count": count("image_metadata.sensor")}
 
 # 조건 없는 기준 시나리오: 전체 촬영 수와 분류 누락 확인에 사용
@@ -459,28 +588,28 @@ CAPTURE = Scenario("capture", START, END, key="request_id", groups=(IMAGE_METADA
 # start/end는 같고 중간 로그로 구분되는 시나리오
 CAPTURE_HDR = Scenario(
     "capture_hdr", START, END, key="request_id",
-    marks={"hdr": HDR},
+    mid_events={"hdr": HDR},
     groups=(IMAGE_METADATA,),
-    when=lambda r: "hdr" in r.marks,
+    when=lambda r: "hdr" in r.mid_events,
     metrics=COMMON | {"hdr_to_end_ms": elapsed_ms("hdr", "end")},
 )
 
 # 후처리 start가 request_id와 ppp_id를 잇는 인계 로그 역할을 함
 POSTPROCESS = Scenario(
     "postprocess",
-    Pattern("PostProc", r"job start ppp=(?P<ppp_id>\d+) req=(?P<request_id>\d+)"),
-    Pattern("PostProc", r"job done ppp=(?P<ppp_id>\d+)"),
+    Pattern(("PostProc",), r"job start ppp=(?P<ppp_id>\d+) req=(?P<request_id>\d+)"),
+    Pattern(("PostProc",), r"job done ppp=(?P<ppp_id>\d+)"),
     key="ppp_id", metrics={"total_ms": elapsed_ms("start", "end")},
 )
 SAVE = Scenario(
     "save",
-    Pattern("MediaSaver", r"save start ppp=(?P<ppp_id>\d+)"),
-    Pattern("MediaSaver", r"save done ppp=(?P<ppp_id>\d+)"),
+    Pattern(("MediaSaver",), r"save start ppp=(?P<ppp_id>\d+)"),
+    Pattern(("MediaSaver",), r"save done ppp=(?P<ppp_id>\d+)"),
     key="ppp_id", metrics={"total_ms": elapsed_ms("start", "end")},
 )
 
 # 단일 로그 이벤트
-ERROR = Scenario("camera_error", Pattern("CameraService", r"error code=(?P<code>\d+)"))
+ERROR = Scenario("camera_error", Pattern(("CameraService",), r"error code=(?P<code>\d+)"))
 
 
 def shutter_to_saved_ms(fr):
@@ -492,7 +621,7 @@ def shutter_to_saved_ms(fr):
 
 def post_ms_per_frame(fr):  # capture에서 만든 ImageMetadata를 다른 단계의 계산에 재사용
     posts = fr.stages["postprocess"]
-    frames = fr.stages["capture"][0].data["image_metadata"]
+    frames = fr.stages["capture"][0].group_data["image_metadata"]
     if not posts or not frames:
         return None
     return round((posts[0].end.ts - posts[0].start.ts) * 1000 / len(frames), 3)
@@ -502,8 +631,8 @@ PHOTO = Flow(
     "photo",
     root="capture",
     links=(
-        Link("capture", "postprocess", on="request_id", within_s=10),
-        Link("postprocess", "save", on="ppp_id", within_s=30),
+        Link("capture", "postprocess", match=(same_id("request_id"), starts_within(10))),
+        Link("postprocess", "save", match=(same_id("ppp_id"), starts_within(30))),
     ),
     metrics={"shutter_to_saved_ms": shutter_to_saved_ms, "post_ms_per_frame": post_ms_per_frame},
 )
@@ -550,7 +679,7 @@ def to_json(results):
 
 4장의 코드로 실행한 결과입니다.
 
-| `Record` | ID | 상태 | metric |
+| `ScenarioRecord` | ID | 상태 | metric |
 |---|---|---|---|
 | `capture` | req 7 | `ok` | `total_ms=200`, `frame_count=2` |
 | `capture_hdr` | req 7 | `ok` | `total_ms=200`, `frame_count=2`, `hdr_to_end_ms=80` |
@@ -568,7 +697,7 @@ def to_json(results):
 
 ### 5.1 구간 수집
 
-한 줄마다 태그 조회, 정규식 검사, 열린 구간 찾기를 순서대로 거칩니다.
+한 줄마다 정규식 검사와 열린 구간 찾기를 순서대로 거칩니다.
 
 ```mermaid
 sequenceDiagram
@@ -582,19 +711,19 @@ sequenceDiagram
     E->>C: 열기 (key=7)
     E->>H: 열기 (key=7)
     L->>E: WifiService 로그
-    Note over E: 등록되지 않은 태그이므로 버림
+    Note over E: 일치하는 정규식이 없으므로 버림
     L->>E: frame=1 iso=400 (req=7)
-    E->>C: mark 추가
-    E->>H: mark 추가
+    E->>C: 중간 event 추가
+    E->>H: 중간 event 추가
     L->>E: hdr merge req=7
-    E->>H: mark 추가
+    E->>H: 중간 event 추가
     L->>E: capture done req=7
     E->>C: 닫기
-    C->>O: Record(capture, ok)
+    C->>O: ScenarioRecord(capture, ok)
     E->>H: 닫기
-    Note over H: Group 조립, when 판정, metric 계산
+    Note over H: EventGroup 조립, when 판정, metric 계산
     alt when이 참
-        H->>O: Record(capture_hdr, ok)
+        H->>O: ScenarioRecord(capture_hdr, ok)
     else when이 거짓
         Note over H: 결과를 내지 않음
     end
@@ -602,7 +731,7 @@ sequenceDiagram
 
 ### 5.2 비동기 단계 연결
 
-`Flow`는 로그를 다 읽은 뒤 `Record`끼리 연결하므로, 단계가 서로 겹치거나 촬영이 끝난 뒤에 진행되어도 됩니다.
+`Flow`는 로그를 다 읽은 뒤 `ScenarioRecord`끼리 연결하므로, 단계가 서로 겹치거나 촬영이 끝난 뒤에 진행되어도 됩니다.
 
 ```mermaid
 sequenceDiagram
@@ -616,10 +745,10 @@ sequenceDiagram
     C-)P: 인계 (request_id=7, ppp_id=31)
     U->>C: 다음 셔터 가능
     P-)S: 인계 (ppp_id=31)
-    Note over C,S: 각 단계는 독립된 Record로 수집됨
-    C->>J: capture Record (request_id=7)
-    P->>J: postprocess Record (request_id=7, ppp_id=31)
-    S->>J: save Record (ppp_id=31)
+    Note over C,S: 각 단계는 독립된 ScenarioRecord로 수집됨
+    C->>J: capture ScenarioRecord (request_id=7)
+    P->>J: postprocess ScenarioRecord (request_id=7, ppp_id=31)
+    S->>J: save ScenarioRecord (ppp_id=31)
     J->>J: request_id로 연결, ppp_id로 연결
     Note over J: FlowRecord(photo)
 ```
@@ -648,7 +777,7 @@ stateDiagram-v2
 | 상태 | 의미 | metric |
 |---|---|---|
 | `ok` | 정상적으로 닫힘 | 계산함 |
-| `ambiguous` | 겹친 구간을 구분할 수 없음. 겹친 수는 `starts`에 남음 | 계산하지 않음 |
+| `ambiguous` | 겹친 구간을 구분할 수 없음. 겹친 수는 `start_count`에 남음 | 계산하지 않음 |
 | `timeout` | 제한 시간 안에 end가 없음 | 계산하지 않음 |
 | `incomplete` | end 전에 로그가 끝남 | 계산하지 않음 |
 
@@ -661,34 +790,39 @@ stateDiagram-v2
 | 조건 없는 기준 시나리오(`capture`) 유지 | 어느 종류로도 분류되지 않은 촬영과 중복 분류를 찾을 수 있음 |
 | 겹치면 추정하지 않고 `ambiguous`로 표시 | 잘못된 값이 `ok`로 통계에 섞이는 것보다 측정을 포기하는 편이 안전함 |
 | 실패한 구간도 결과로 남김 | 실패가 빠지면 성능 통계가 실제보다 좋아 보임 |
-| metric의 계산은 분리하되 선택은 시나리오가 함 | mark 이름에 의존하는 계산을 mark 정의와 같은 곳에서 볼 수 있음 |
+| metric의 계산은 분리하되 선택은 시나리오가 함 | 중간 event 이름에 의존하는 계산을 그 정의와 같은 곳에서 볼 수 있음 |
 | 단계를 하나의 긴 구간이 아닌 `Flow`로 연결 | 비동기 단계는 서로 겹치고 ID도 달라질 수 있음 |
+| `Link`의 조건을 고정 필드가 아닌 함수로 받음 | ID 이름, ID 개수, 시간 등 연결 방식이 늘어도 모델과 `join`을 고치지 않음 |
+| `logcat_tags`를 기록만 하고 매칭에는 쓰지 않음 | 태그가 다른 유사 로그를 놓치지 않기 위함. 실제 로그로 검증한 뒤 `match_tags`로 켬 |
 | 다른 단계의 데이터를 복사하지 않고 참조 | 원본이 하나라서 값이 어긋나지 않음 |
 
-### Group과 Scenario의 선택 기준
+### EventGroup과 Scenario의 선택 기준
 
-- **`Group`:** 항상 구간 안에서 찍히고 구간의 `key`가 함께 찍히는 로그 묶음
+- **`EventGroup`:** 항상 구간 안에서 찍히고 구간의 `key`가 함께 찍히는 로그 묶음
 - **별도 `Scenario` + `Link`:** 구간이 끝난 뒤에도 찍히거나, 다른 ID만 있거나, 자체 소요 시간을 재야 하는 경우
 
 ## 7. 알려진 한계
 
 - **조건부 시나리오의 실패:** `when`의 근거 로그가 찍히기 전에 끊긴 구간과 `ambiguous` 구간은 기준 시나리오에만 남습니다.
 - **집계:** 전체 촬영 수는 `capture`로만 세야 합니다. 모든 시나리오를 합하면 중복 집계됩니다.
-- **ID가 없는 mark와 end:** `key`를 지정한 시나리오에서는 버려집니다.
-- **end 뒤에 도착한 mark:** 버려집니다. 필요하면 별도 `Scenario`로 만들어 연결합니다.
-- **반복된 mark:** `elapsed_ms`와 `value`는 첫 번째 것만 사용합니다.
-- **Group의 같은 필드:** 여러 로그에 있으면 `marks` 선언 순서상 나중 값이 남습니다. 의미가 다르면 필드 이름을 나눕니다.
-- **예약된 이름:** `start`와 `end`는 mark 이름으로 쓸 수 없습니다.
-- **이름 오타:** metric의 mark 이름이 틀려도 오류 없이 `None`이나 0이 됩니다. 시나리오마다 실제 로그 조각으로 결과를 확인하는 테스트가 필요합니다.
+- **ID가 없는 중간 event와 end:** `key`를 지정한 시나리오에서는 버려집니다.
+- **end 뒤에 도착한 중간 event:** 버려집니다. 필요하면 별도 `Scenario`로 만들어 연결합니다.
+- **반복된 중간 event:** `elapsed_ms`와 `value`는 첫 번째 것만 사용합니다.
+- **EventGroup의 같은 필드:** 여러 로그에 있으면 `mid_events` 선언 순서상 나중 값이 남습니다. 의미가 다르면 필드 이름을 나눕니다.
+- **예약된 이름:** `start`와 `end`는 중간 event 이름으로 쓸 수 없습니다.
+- **이름 오타:** metric의 중간 event 이름이 틀려도 오류 없이 `None`이나 0이 됩니다. 시나리오마다 실제 로그 조각으로 결과를 확인하는 테스트가 필요합니다.
 - **시각:** `epoch`은 벽시계 기준이라 시간 동기화 때 값이 튈 수 있습니다. 정밀 측정에는 `-v monotonic`이나 로그에 찍힌 소요 시간을 사용합니다.
-- **ID 재사용:** 카메라나 프로세스가 재시작되어 번호가 반복되면 `within_s` 안에서는 잘못 연결될 수 있습니다.
+- **태그 미사용:** 다른 모듈이 찍은 같은 문구도 수집됩니다. `error code=`처럼 흔한 문구는 정규식을 더 구체적으로 써야 합니다.
+- **시간만으로 연결:** 조건에 맞는 후보가 모두 연결되므로 연사에서는 다른 촬영의 단계가 섞일 수 있고, 결과에 추정이라는 표시도 남지 않습니다.
+- **ID 재사용:** 카메라나 프로세스가 재시작되어 번호가 반복되면 `starts_within` 범위 안에서는 잘못 연결될 수 있습니다.
 
 ## 8. 실제 로그에서 확인할 것
 
-1. **공통 ID:** 촬영의 start, end, 중간 로그에 같은 `request_id`가 찍히는가? 없으면 연사를 구분할 수 없습니다.
-2. **인계 로그:** `request_id`와 `ppp_id`처럼 앞뒤 단계의 ID가 함께 찍히는 로그가 있는가? 없으면 시간, 순서, `pid`/`tid`로 추정해야 하며 결과에 추정임을 표시해야 합니다.
-3. **메타데이터 위치:** 메타데이터 로그가 촬영 구간 안에서 `request_id`와 함께 찍히는가? 아니면 `Group` 대신 별도 `Scenario`로 만듭니다.
+1. **공통 ID:** 한 시나리오의 start, end, 중간 로그에 같은 ID가 찍히는가? 그 이름과 형식은 무엇인가? 없으면 연사를 구분할 수 없습니다.
+2. **연결 단서:** 앞뒤 단계를 잇는 값이 별도 로그나 다음 단계의 로그 안에 있는가? ([4.5](#연결-단서의-위치)) 없으면 시간, 순서, `pid`/`tid`로 추정해야 하며 결과에 추정임을 표시해야 합니다.
+3. **메타데이터 위치:** 메타데이터 로그가 촬영 구간 안에서 구간의 `key`와 함께 찍히는가? 아니면 `EventGroup` 대신 별도 `Scenario`로 만듭니다.
 4. **셔터 재입력:** 이전 촬영이 끝나기 전에 셔터를 다시 누를 수 있는가?
 5. **start의 고유성:** start로 쓸 로그가 촬영마다 정확히 한 번 찍히는가?
+6. **logcat 태그:** 같은 문구가 어떤 태그들로 찍히는가? `match_tags`를 켜도 결과가 같은가?
 
-확인 방법: 촬영 1회의 로그에서 `request_id` 값을 검색하고, 같은 줄에 나온 다른 ID로 다시 검색하는 과정을 파일 저장 로그까지 반복합니다. 끊기는 지점이 추정 로직이나 로그 추가가 필요한 곳입니다.
+확인 방법: 촬영 1회의 로그에서 start에 찍힌 ID 값을 검색하고, 같은 줄에 나온 다른 ID로 다시 검색하는 과정을 파일 저장 로그까지 반복합니다. 끊기는 지점이 추정 로직이나 로그 추가가 필요한 곳입니다.
