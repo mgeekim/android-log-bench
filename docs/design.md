@@ -26,17 +26,22 @@ logcat 로그에서 시나리오별 성능과 이벤트 정보를 추출해 JSON
 
 ```mermaid
 flowchart LR
-    LOG[logcat 텍스트] --> P["logcat.py<br/>parse"]
-    P -->|LogLine| E["engine.py<br/>run"]
-    DEF["scenarios/*.py<br/>Scenario, EventGroup, Flow 정의"] -.-> E
-    DEF -.-> J
-    E -->|CollectedScenario| J["flow.py<br/>join"]
-    E -->|CollectedScenario| C["measure"]
-    J -->|CollectedFlow| C
-    M["metrics/*.py<br/>metric 정의"] -.-> C
-    C -->|수집 결과 + metric 값| O["outputs.py"]
-    O --> X[JSON / 엑셀 / 대시보드]
+    log[logcat 텍스트] --> parse["logcat.py<br/>parse"]
+    parse -->|저장된 로그| run["engine.py<br/>run"]
+    run -->|CollectedScenario| join["flow.py<br/>join"]
+    parse -->|실시간 로그| watch["live.py<br/>watch"]
+    run -->|CollectedScenario| measure
+    join -->|CollectedFlow| measure
+    watch -->|CollectedScenario, CollectedFlow| measure
+    collection["scenarios/*.py<br/>Scenario, EventGroup, Flow 정의"] -.-> run
+    collection -.-> join
+    collection -.-> watch
+    metrics["metrics/*.py<br/>metric 정의"] -.-> measure
+    measure -->|수집 결과 + metric 값| outputs["outputs.py"]
+    outputs --> result[JSONL / 엑셀 / 대시보드]
 ```
+
+저장된 로그와 실시간 로그는 수집과 연결을 실행하는 방식만 다르고, 정의와 나머지 단계는 같습니다. `cli.py`가 전체 단계를 잇습니다.
 
 | 요소 | 책임 |
 |---|---|
@@ -51,6 +56,7 @@ flowchart LR
 
 ```
 android_log_bench/
+  cli.py               # 실행 진입점, 전체 단계 연결
   logcat.py            # 텍스트 → LogLine
   model.py             # Pattern, EventGroup, Scenario, Flow, CollectedScenario, CollectedFlow 등
   engine.py            # LogLine + Scenario → CollectedScenario
@@ -72,6 +78,7 @@ android_log_bench/
 | 여러 시나리오에 쓰는 새 기본 계산 | `CollectedScenario`에 메서드 추가 |
 | 새 출력 형태 | `outputs.py`에 함수 추가 |
 | logcat 포맷 변경 | `logcat.py` |
+| 실행할 시나리오나 metric 묶음 변경 | `cli.py` |
 
 ## 3. 클래스 다이어그램
 
@@ -297,6 +304,7 @@ class CollectedFlow:
 ```python
 # logcat.py
 import re
+from collections import Counter
 from dataclasses import dataclass
 
 LOGCAT_LINE = re.compile(
@@ -315,14 +323,20 @@ class LogLine:
     message: str
 
 
-def parse(raw_lines):
+def parse(raw_lines, line_counts=None):
+    line_counts = Counter() if line_counts is None else line_counts
     for raw_line in raw_lines:
-        if parsed := LOGCAT_LINE.match(raw_line):  # "--------- beginning of main" 등은 건너뜀
+        if parsed := LOGCAT_LINE.match(raw_line):
+            line_counts["parsed"] += 1
             yield LogLine(
                 float(parsed["timestamp"]), int(parsed["process_id"]), int(parsed["thread_id"]),
                 parsed["level"], parsed["tag"], parsed["message"],
             )
+        elif raw_line.strip() and not raw_line.startswith("---------"):  # 빈 줄과 버퍼 구분선은 정상
+            line_counts["skipped"] += 1
 ```
+
+형식이 맞지 않는 줄은 건너뛰되 `line_counts`에 개수를 남깁니다. logcat 옵션이 다르면 모든 줄이 버려져 결과가 비는데, 이 개수가 없으면 로그에 해당 시나리오가 없는 것과 구분할 수 없습니다.
 
 ### 4.3 엔진
 
@@ -869,23 +883,74 @@ def to_jsonl(collected, metrics):  # 한 건을 한 줄로 출력하므로 실�
     return json.dumps(asdict(collected) | {"metrics": metrics}, ensure_ascii=False)
 ```
 
-저장된 로그는 수집, 연결, 계산, 출력을 차례로 실행합니다.
+`cli.py`가 전체 단계를 잇습니다. 파일을 지정하면 저장된 로그로, 지정하지 않으면 표준 입력을 실시간 로그로 처리합니다.
 
 ```python
-# 실행 예시
+# cli.py
+import argparse
+import sys
+from collections import Counter
+
+from .engine import run
+from .flow import join
+from .live import watch
+from .logcat import parse
+from .metrics.camera import FLOW_METRICS, SCENARIO_METRICS
+from .model import CollectedFlow
+from .outputs import to_jsonl
+from .scenarios.camera import FLOWS, SCENARIOS
+
+
 def metrics_for(collected):
     if isinstance(collected, CollectedFlow):
         return FLOW_METRICS.get(collected.flow, {})
     return SCENARIO_METRICS.get(collected.scenario, {})
 
 
-collected_scenarios = list(run(parse(raw_lines), SCENARIOS))
-collected_flows = [
-    collected_flow for flow in FLOWS for collected_flow in join(flow, collected_scenarios)
-]
-for collected in [*collected_scenarios, *collected_flows]:
-    print(to_jsonl(collected, collected.measure(metrics_for(collected))))
+def collect_saved(log_lines):
+    collected_scenarios = list(run(log_lines, SCENARIOS))
+    yield from collected_scenarios
+    for flow in FLOWS:
+        yield from join(flow, collected_scenarios)
+
+
+def print_results(collected_results):
+    for collected in collected_results:
+        print(to_jsonl(collected, collected.measure(metrics_for(collected))), flush=True)
+
+
+def main(arguments=None):
+    argument_parser = argparse.ArgumentParser(prog="android_log_bench")
+    argument_parser.add_argument("log_file", nargs="?", help="저장된 로그. 없으면 표준 입력을 실시간으로 처리")
+    log_file = argument_parser.parse_args(arguments).log_file
+
+    line_counts = Counter()
+    try:
+        if log_file:
+            with open(log_file, encoding="utf-8", errors="replace") as raw_lines:
+                print_results(collect_saved(parse(raw_lines, line_counts)))
+        else:
+            sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+            print_results(watch(parse(sys.stdin, line_counts), SCENARIOS, FLOWS))
+    except KeyboardInterrupt:  # 실시간 처리를 Ctrl+C로 끝내는 것은 정상
+        pass
+    print(f"처리한 줄 {line_counts['parsed']}, 형식이 달라 건너뛴 줄 {line_counts['skipped']}", file=sys.stderr)
+    return 0 if line_counts["parsed"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
 ```
+
+```sh
+# 저장된 로그
+python -m android_log_bench.cli capture.log > result.jsonl
+
+# 실시간 로그
+adb logcat -T 1 -v threadtime -v epoch | python -m android_log_bench.cli
+```
+
+결과는 표준 출력에, 줄 수는 표준 오류에 쓰므로 결과 파일에 섞이지 않습니다. 처리한 줄이 하나도 없으면 종료 코드 1을 반환합니다.
 
 ### 4.8 실시간 처리
 
@@ -962,12 +1027,6 @@ def watch(log_lines, scenarios, flows):
     yield from add_to_joins(engine.close())
     for live_join in live_joins:
         yield from live_join.close()
-```
-
-```python
-# 실시간 실행 예시: adb logcat -T 1 -v threadtime -v epoch | python ...
-for collected in watch(parse(sys.stdin), SCENARIOS, FLOWS):
-    print(to_jsonl(collected, collected.measure(metrics_for(collected))), flush=True)
 ```
 
 #### `wait_seconds` 정하기
@@ -1140,6 +1199,7 @@ stateDiagram-v2
 - **예외:** metric 함수의 예외는 해당 metric에만 기록되지만, `when`, `match`, `EventGroup.build`에서 예외가 나면 전체 실행이 멈춥니다.
 - **실시간에서 로그가 멈춘 경우:** 시간은 로그가 들어올 때만 흐릅니다. 로그가 끊기면 `timeout`과 `CollectedFlow`가 나오지 않으므로, 필요하면 타이머에서 `tick`을 호출해야 합니다.
 - **실시간 연결의 범위:** `root`보다 먼저 시작한 단계는 확정 전에 버려집니다. 그런 단계가 있으면 저장된 로그를 `join`으로 처리합니다.
+- **건너뛴 줄 수:** 실행이 끝날 때만 표시하므로, 실시간 처리 중에는 형식이 달라 결과가 비는 것을 바로 알 수 없습니다.
 - **실시간 강제 종료:** 입력이 끝나지 않고 프로세스가 중단되면 진행 중이던 구간과 확정 전의 흐름은 출력되지 않습니다.
 - **시각:** `epoch`은 벽시계 기준이라 시간 동기화 때 값이 튈 수 있습니다. 정밀 측정에는 `-v monotonic`이나 로그에 찍힌 소요 시간을 사용합니다.
 - **태그 미사용:** 다른 모듈이 찍은 같은 문구도 수집됩니다. `error code=`처럼 흔한 문구는 정규식을 더 구체적으로 써야 합니다.
