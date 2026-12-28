@@ -20,6 +20,7 @@ logcat 로그에서 시나리오별 성능과 이벤트 정보를 추출해 JSON
 | R10 | 중간 로그들을 하나의 데이터로 묶고 다른 곳에서 재사용한다 | `EventGroup` |
 | R11 | 출력 형태가 여러 가지일 수 있다 | 수집 결과와 metric 값만 입력받는 출력 함수 |
 | R12 | 시나리오 확장과 유지보수가 쉬워야 한다 | 정의와 엔진 분리, 새 시나리오는 정의만 추가 |
+| R13 | 로그가 들어오는 동안 수집과 metric 계산을 함께 한다 | `watch` ([4.8](#48-실시간-처리)) |
 
 ## 2. 전체 구조
 
@@ -54,7 +55,8 @@ android_log_bench/
   model.py             # Pattern, EventGroup, Scenario, Flow, CollectedScenario, CollectedFlow 등
   engine.py            # LogLine + Scenario → CollectedScenario
   flow.py              # CollectedScenario + Flow → CollectedFlow
-  outputs.py           # 결과 → JSON 등
+  live.py              # 실시간 수집과 연결
+  outputs.py           # 결과 → JSONL 등
   scenarios/camera.py  # 카메라 수집 정의
   metrics/camera.py    # 카메라 metric 정의
 ```
@@ -109,6 +111,7 @@ classDiagram
         +str root
         +tuple links
         +Callable when
+        +float wait_s
     }
     class LogLine {
         +float ts
@@ -213,12 +216,23 @@ class Flow:
     root: str
     links: tuple[Link, ...]  # 앞 단계부터 순서대로 선언
     when: Callable[["CollectedFlow"], bool] | None = None
+    wait_s: float = 60.0  # 실시간에서 root의 start부터 이 시간이 지나면 확정
 
 
 @dataclass(frozen=True)
 class Event:  # Pattern에 일치한 로그 한 줄
     ts: float
     fields: dict[str, str]
+
+
+def calculate(metrics, collected):
+    values = {}
+    for name, calc in metrics.items():
+        try:
+            values[name] = calc(collected)
+        except Exception as e:  # metric 하나의 오류로 전체 수집이 멈추지 않게 함
+            values[name] = {"error": repr(e)}
+    return values
 
 
 @dataclass
@@ -251,7 +265,7 @@ class CollectedScenario:
     def measure(self, metrics):
         if self.status != "ok":
             return {}
-        return {name: calc(self) for name, calc in metrics.items()}
+        return calculate(metrics, self)
 
 
 @dataclass
@@ -263,7 +277,7 @@ class CollectedFlow:
     def measure(self, metrics):
         if any(c.status != "ok" for stage in self.stages.values() for c in stage):
             return {}
-        return {name: calc(self) for name, calc in metrics.items()}
+        return calculate(metrics, self)
 ```
 
 ### 4.2 로그 파싱
@@ -299,7 +313,7 @@ def parse(lines):
 
 ### 4.3 엔진
 
-로그를 한 번만 읽으며 `(시나리오 이름, key 값)`마다 열린 구간을 따로 관리합니다. "병렬 수집"은 논리적인 의미이며 스레드를 쓰지 않습니다.
+로그를 한 줄씩 받아 한 번만 읽으며 `(시나리오 이름, key 값)`마다 열린 구간을 따로 관리합니다. "병렬 수집"은 논리적인 의미이며 스레드를 쓰지 않습니다.
 
 `Pattern.logcat_tags`는 기본적으로 매칭에 쓰지 않습니다. 같은 로그로 `match_tags`를 끄고 켠 결과를 비교해, 켜도 빠지는 로그가 없는지 확인한 뒤 사용 여부를 정합니다.
 
@@ -310,25 +324,29 @@ from collections import defaultdict
 from .model import Event, CollectedScenario
 
 
-def run(lines, scenarios, match_tags=False):
-    # end가 마지막: 한 줄이 중간 event이면서 end여도 중간 event가 먼저 기록됨
-    # shortcut: 모든 줄에 모든 정규식을 검사함, 느리면 match_tags를 켜고 태그별 인덱스로 교체
-    patterns = [
-        (sc, role, pat)
-        for sc in scenarios
-        for role, pat in [("start", sc.start), *sc.all_mid_events().items(), ("end", sc.end)]
-        if pat
-    ]
+class Engine:
+    def __init__(self, scenarios, match_tags=False):
+        self.match_tags = match_tags
+        self.opened = {}  # (시나리오 이름, key 값) -> (Scenario, CollectedScenario)
+        # end가 마지막: 한 줄이 중간 event이면서 end여도 중간 event가 먼저 기록됨
+        # shortcut: 모든 줄에 모든 정규식을 검사함, 느리면 match_tags를 켜고 태그별 인덱스로 교체
+        self.patterns = [
+            (sc, role, pat)
+            for sc in scenarios
+            for role, pat in [("start", sc.start), *sc.all_mid_events().items(), ("end", sc.end)]
+            if pat
+        ]
 
-    opened = {}  # (시나리오 이름, key 값) -> (Scenario, CollectedScenario)
-    for line in lines:
-        for slot, (sc, rec) in list(opened.items()):
-            if line.ts - rec.start.ts > sc.timeout_s:
-                del opened[slot]
+    def tick(self, now):
+        for slot, (sc, rec) in list(self.opened.items()):
+            if now - rec.start.ts > sc.timeout_s:
+                del self.opened[slot]
                 yield from finish(sc, rec, "timeout")
 
-        for sc, role, pat in patterns:
-            if match_tags and line.tag not in pat.logcat_tags:
+    def feed(self, line):
+        yield from self.tick(line.ts)
+        for sc, role, pat in self.patterns:
+            if self.match_tags and line.tag not in pat.logcat_tags:
                 continue
             fields = pat.search(line.msg)
             if fields is None:
@@ -337,25 +355,33 @@ def run(lines, scenarios, match_tags=False):
             slot = (sc.name, fields.get(sc.key))
 
             if role == "start":
-                if slot in opened:
-                    opened[slot][1].start_count += 1  # 닫지 않고 겹침만 기록
+                if slot in self.opened:
+                    self.opened[slot][1].start_count += 1  # 닫지 않고 겹침만 기록
                 elif sc.end is None:
                     yield from finish(sc, CollectedScenario(sc.name, event), "ok")
                 else:
-                    opened[slot] = (sc, CollectedScenario(sc.name, event))
-            elif slot in opened:
-                rec = opened[slot][1]
+                    self.opened[slot] = (sc, CollectedScenario(sc.name, event))
+            elif slot in self.opened:
+                rec = self.opened[slot][1]
                 if role != "end":
                     rec.mid_events.setdefault(role, []).append(event)
                     continue
                 rec.end_count += 1
                 if rec.end_count == rec.start_count:
-                    del opened[slot]
+                    del self.opened[slot]
                     rec.end = event
                     yield from finish(sc, rec, "ok" if rec.start_count == 1 else "ambiguous")
 
-    for sc, rec in opened.values():
-        yield from finish(sc, rec, "incomplete")
+    def close(self):
+        for sc, rec in self.opened.values():
+            yield from finish(sc, rec, "incomplete")
+
+
+def run(lines, scenarios, match_tags=False):
+    engine = Engine(scenarios, match_tags)
+    for line in lines:
+        yield from engine.feed(line)
+    yield from engine.close()
 
 
 def finish(sc, rec, status):
@@ -389,7 +415,7 @@ def build_groups(sc, rec):
 
 - **기본 계산(`elapsed_ms`, `value`, `count`):** 어느 시나리오에나 쓸 수 있으므로 `CollectedScenario`의 메서드로 둡니다. 필요한 로그가 없으면 `elapsed_ms`와 `value`는 `None`, `count`는 0을 반환합니다.
 - **특정 시나리오의 metric(`hdr_to_end_ms` 등):** metric 정의에 둡니다. 공통 클래스에 넣으면 무관한 시나리오에도 생기고, metric을 추가할 때마다 공통 클래스를 고쳐야 합니다.
-- **`measure`:** 결과를 반환만 하고 객체에 저장하지 않습니다. 그래서 같은 수집 결과에 다른 metric 정의를 적용할 수 있습니다. 수집에 실패한 구간이면 빈 dict를 반환합니다.
+- **`measure`:** 결과를 반환만 하고 객체에 저장하지 않습니다. 그래서 같은 수집 결과에 다른 metric 정의를 적용할 수 있습니다. 수집에 실패한 구간이면 빈 dict를 반환합니다. metric 함수에서 예외가 나면 그 metric만 `{"error": ...}`로 기록하고 나머지는 계속 계산합니다.
 
 ### 4.5 단계 연결
 
@@ -425,29 +451,31 @@ def starts_within(seconds):
     return lambda s, d: 0 <= d.start.ts - s.start.ts <= seconds
 
 
+def link(flow, root, by_name):
+    stages = {flow.root: [root]}
+    # shortcut: 모든 후보를 비교함, 로그가 커져 느려지면 시간순 정렬로 후보를 줄임
+    for ln in flow.links:
+        found = stages.setdefault(ln.dst, [])
+        found += [
+            d for d in by_name[ln.dst]
+            if d not in found and any(all(ok(s, d) for ok in ln.match) for s in stages[ln.src])
+        ]
+    cf = CollectedFlow(flow.name, stages, [name for name, recs in stages.items() if not recs])
+    return None if flow.when and not flow.when(cf) else cf
+
+
 def join(flow, records):
     by_name = defaultdict(list)
     for r in records:
         by_name[r.scenario].append(r)
-
-    # shortcut: 모든 후보를 비교함, 로그가 커져 느려지면 시간순 정렬로 후보를 줄임
     for root in by_name[flow.root]:
-        stages = {flow.root: [root]}
-        for ln in flow.links:
-            found = stages.setdefault(ln.dst, [])
-            found += [
-                d for d in by_name[ln.dst]
-                if d not in found and any(all(ok(s, d) for ok in ln.match) for s in stages[ln.src])
-            ]
-        fr = CollectedFlow(flow.name, stages, [name for name, recs in stages.items() if not recs])
-        if flow.when and not flow.when(fr):
-            continue
-        yield fr
+        if cf := link(flow, root, by_name):
+            yield cf
 ```
 
 #### 연결 과정
 
-연결은 로그를 읽는 중이 아니라 **모든 `CollectedScenario`가 만들어진 뒤** 수행합니다. 다음 가상 로그로 과정을 따라가 봅니다. 시나리오 `a`, `a_to_b`, `b`는 아래 [연결 단서의 위치](#연결-단서의-위치)의 예시와 같습니다.
+`join`은 로그를 읽는 중이 아니라 **모든 `CollectedScenario`가 만들어진 뒤** 연결합니다. 실시간으로 연결하는 방법은 [4.8장](#48-실시간-처리)에 있습니다. 다음 가상 로그로 과정을 따라가 봅니다. 시나리오 `a`, `a_to_b`, `b`는 아래 [연결 단서의 위치](#연결-단서의-위치)의 예시와 같습니다.
 
 ```text
 1.000  1  1 I X: A begin a=1
@@ -692,7 +720,7 @@ c.value("image_metadata.sensor", "iso", int)
 | `c.elapsed_ms("hrd", "end")` | `None` |
 | `c.count("hrd")` | `0` |
 | `c.value("hrd", "iso")` | `None` |
-| `c.value("image_metadata.sensor", "isoo")` | `KeyError`로 실행이 멈춤 |
+| `c.value("image_metadata.sensor", "isoo")` | `KeyError`. `measure`에서는 그 metric만 오류로 기록 |
 
 #### 복잡한 metric 작성하기
 
@@ -751,22 +779,112 @@ import json
 from dataclasses import asdict
 
 
-def to_json(results):
-    rows = [asdict(collected) | {"metrics": metrics} for collected, metrics in results]
-    return json.dumps(rows, ensure_ascii=False, indent=2)
+def to_jsonl(collected, metrics):  # 한 건을 한 줄로 출력하므로 실시간에서도 바로 쓸 수 있음
+    return json.dumps(asdict(collected) | {"metrics": metrics}, ensure_ascii=False)
 ```
 
-수집, 연결, 계산, 출력을 차례로 실행합니다. 수집과 metric 정의가 만나는 곳은 여기뿐입니다.
+저장된 로그는 수집, 연결, 계산, 출력을 차례로 실행합니다.
 
 ```python
 # 실행 예시
+def metrics_for(item):
+    if isinstance(item, CollectedFlow):
+        return FLOW_METRICS.get(item.flow, {})
+    return SCENARIO_METRICS.get(item.scenario, {})
+
+
 collected = list(run(parse(lines), SCENARIOS))
 flows = [cf for flow in FLOWS for cf in join(flow, collected)]
-
-results = [(c, c.measure(SCENARIO_METRICS.get(c.scenario, {}))) for c in collected]
-results += [(cf, cf.measure(FLOW_METRICS.get(cf.flow, {}))) for cf in flows]
-print(to_json(results))
+for item in [*collected, *flows]:
+    print(to_jsonl(item, item.measure(metrics_for(item))))
 ```
+
+### 4.8 실시간 처리
+
+로그가 들어오는 동안 수집, 연결, 계산을 함께 합니다. 수집 정의, metric 정의, `Link` 조건은 저장된 로그와 똑같이 사용합니다.
+
+```mermaid
+flowchart LR
+    A[adb logcat] --> P[parse] --> E["Engine.feed"]
+    E -->|CollectedScenario<br/>구간이 끝날 때마다| M[measure]
+    E --> J["LiveJoin"]
+    J -->|CollectedFlow<br/>wait_s가 지날 때마다| M
+    M --> O["to_jsonl"]
+```
+
+| 결과 | 나오는 시점 |
+|---|---|
+| `CollectedScenario`와 그 metric | 구간이 끝나는 즉시. 실패는 `timeout_s`가 지난 뒤 |
+| `CollectedFlow`와 그 metric | `root`의 start로부터 `Flow.wait_s`가 지난 뒤 |
+
+```python
+# live.py
+from collections import defaultdict
+
+from .engine import Engine
+from .flow import link
+
+
+class LiveJoin:
+    def __init__(self, flow):
+        self.flow = flow
+        self.waiting = []  # 아직 확정하지 않은 root
+        self.by_name = defaultdict(list)
+
+    def add(self, c):
+        self.by_name[c.scenario].append(c)
+        if c.scenario == self.flow.root:
+            self.waiting.append(c)
+
+    def tick(self, now):
+        def old(c):
+            return now - c.start.ts > self.flow.wait_s
+
+        found = self.confirm([c for c in self.waiting if old(c)])
+        self.waiting = [c for c in self.waiting if not old(c)]
+        for name, cs in self.by_name.items():  # 남은 root보다 먼저 시작한 결과는 버림
+            self.by_name[name] = [c for c in cs if not old(c)]
+        return found
+
+    def close(self):
+        return self.confirm(self.waiting)
+
+    def confirm(self, roots):
+        return [cf for root in roots if (cf := link(self.flow, root, self.by_name))]
+
+
+def watch(lines, scenarios, flows):
+    engine = Engine(scenarios)
+    joins = [LiveJoin(flow) for flow in flows]
+
+    def collect(records):
+        for c in records:
+            for j in joins:
+                j.add(c)
+            yield c
+
+    for line in lines:
+        yield from collect(engine.feed(line))
+        for j in joins:
+            yield from j.tick(line.ts)
+    yield from collect(engine.close())
+    for j in joins:
+        yield from j.close()
+```
+
+```python
+# 실시간 실행 예시: adb logcat -T 1 -v threadtime -v epoch | python ...
+for item in watch(parse(sys.stdin), SCENARIOS, FLOWS):
+    print(to_jsonl(item, item.measure(metrics_for(item))), flush=True)
+```
+
+#### `wait_s` 정하기
+
+실시간에서는 다음 단계의 로그가 아직 안 온 것인지, 영영 안 올 것인지 알 수 없습니다. 한 단계가 몇 번 일어나는지도 모르므로, 단계가 모두 채워져도 바로 확정하지 않고 `wait_s`까지 기다립니다.
+
+- `wait_s`는 `root`의 start부터 **마지막 단계가 끝날 때까지** 걸리는 시간보다 길어야 합니다. 짧으면 늦게 끝난 단계가 `missing`이 되거나 빠집니다.
+- 실패한 단계도 `timeout`으로 연결하려면 그 단계의 `timeout_s`까지 포함해야 합니다.
+- 각 단계가 항상 한 번만 일어난다고 확인되면, 모두 채워졌을 때 바로 확정하도록 바꿀 수 있습니다.
 
 ## 5. 동작 예시
 
@@ -904,6 +1022,8 @@ stateDiagram-v2
 | 겹치면 추정하지 않고 `ambiguous`로 표시 | 잘못된 값이 `ok`로 통계에 섞이는 것보다 측정을 포기하는 편이 안전함 |
 | 실패한 구간도 결과로 남김 | 실패가 빠지면 성능 통계가 실제보다 좋아 보임 |
 | 수집과 metric을 완전히 분리 | 수집 결과는 사실이고 metric은 해석이라 바뀌는 시점이 다름. 시나리오를 고치지 않고 metric을 추가하거나 다시 계산할 수 있음 |
+| 실시간 처리를 ReactiveX가 아닌 제너레이터로 구성 | 구간 구분과 연결 규칙은 어차피 직접 작성해야 하고, 로그의 시각만 기준으로 삼아 저장된 로그와 같은 결과를 냄. 여러 기기의 로그를 합치거나 구독하는 화면이 여러 개가 되면 다시 검토 |
+| 실시간 `Flow`는 `wait_s`까지 기다린 뒤 확정 | 단계가 몇 번 일어날지 모르므로, 빨리 확정하면 나머지를 놓쳐 틀린 값이 나옴 |
 | 기본 계산은 `CollectedScenario`에, metric 정의는 밖에 둠 | 자기 데이터만 쓰는 계산은 재사용하고, 특정 시나리오의 지식은 공통 클래스에 넣지 않음 |
 | 단계를 하나의 긴 구간이 아닌 `Flow`로 연결 | 비동기 단계는 서로 겹치고 ID도 달라질 수 있음 |
 | `Link`의 조건을 고정 필드가 아닌 함수로 받음 | ID 이름, ID 개수, 시간 등 연결 방식이 늘어도 모델과 `join`을 고치지 않음 |
@@ -925,7 +1045,10 @@ stateDiagram-v2
 - **EventGroup의 같은 필드:** 여러 로그에 있으면 `mid_events` 선언 순서상 나중 값이 남습니다. 의미가 다르면 필드 이름을 나눕니다.
 - **예약된 이름:** `start`와 `end`는 중간 event 이름으로 쓸 수 없습니다.
 - **이름 불일치:** metric 정의는 시나리오와 중간 event를 이름으로 참조합니다. 시나리오 이름이 틀리면 metric이 비고, 중간 event 이름이 틀리면 `None`이나 0이 되며 오류는 나지 않습니다 ([4.6](#metric이-사용하는-이름)). 시나리오마다 실제 로그 조각으로 결과를 확인하는 테스트가 필요합니다.
-- **metric의 예외:** metric 함수 하나에서 예외가 나면 전체 실행이 멈춥니다. 로그가 빠졌을 때는 `None`을 반환하도록 작성합니다.
+- **예외:** metric 함수의 예외는 해당 metric에만 기록되지만, `when`, `match`, `EventGroup.build`에서 예외가 나면 전체 실행이 멈춥니다.
+- **실시간에서 로그가 멈춘 경우:** 시간은 로그가 들어올 때만 흐릅니다. 로그가 끊기면 `timeout`과 `CollectedFlow`가 나오지 않으므로, 필요하면 타이머에서 `tick`을 호출해야 합니다.
+- **실시간 연결의 범위:** `root`보다 먼저 시작한 단계는 확정 전에 버려집니다. 그런 단계가 있으면 저장된 로그를 `join`으로 처리합니다.
+- **실시간 강제 종료:** 입력이 끝나지 않고 프로세스가 중단되면 진행 중이던 구간과 확정 전의 흐름은 출력되지 않습니다.
 - **시각:** `epoch`은 벽시계 기준이라 시간 동기화 때 값이 튈 수 있습니다. 정밀 측정에는 `-v monotonic`이나 로그에 찍힌 소요 시간을 사용합니다.
 - **태그 미사용:** 다른 모듈이 찍은 같은 문구도 수집됩니다. `error code=`처럼 흔한 문구는 정규식을 더 구체적으로 써야 합니다.
 - **시간만으로 연결:** 조건에 맞는 후보가 모두 연결되므로 연사에서는 다른 촬영의 단계가 섞일 수 있고, 결과에 추정이라는 표시도 남지 않습니다.
@@ -939,5 +1062,7 @@ stateDiagram-v2
 4. **셔터 재입력:** 이전 촬영이 끝나기 전에 셔터를 다시 누를 수 있는가?
 5. **start의 고유성:** start로 쓸 로그가 촬영마다 정확히 한 번 찍히는가?
 6. **logcat 태그:** 같은 문구가 어떤 태그들로 찍히는가? `match_tags`를 켜도 결과가 같은가?
+7. **전체 소요 시간:** 첫 단계의 시작부터 마지막 단계의 끝까지 최대 얼마나 걸리는가? 한 단계가 여러 번 일어나는가? `wait_s`를 정하는 기준입니다.
+8. **처리 속도:** 실제 기기의 로그가 들어오는 속도를 따라가는가?
 
 확인 방법: 촬영 1회의 로그에서 start에 찍힌 ID 값을 검색하고, 같은 줄에 나온 다른 ID로 다시 검색하는 과정을 파일 저장 로그까지 반복합니다. 끊기는 지점이 추정 로직이나 로그 추가가 필요한 곳입니다.
