@@ -48,6 +48,7 @@ flowchart LR
 | `Pattern` | 로그 한 줄에서 값 추출 |
 | `Event` | `Pattern`에 일치한 로그 한 줄의 시각과 추출한 값 |
 | `EventGroup` | 여러 줄을 의미 있는 데이터 하나로 조립 |
+| `CollectedEventGroup` | `EventGroup`대로 묶인 event들과 그것으로 조립한 데이터 |
 | `Scenario` | 한 단계의 시작부터 끝까지 수집 |
 | `Flow` | 비동기 단계들을 `Link` 조건으로 연결 |
 | `CollectedScenario` | 시나리오가 한 번 실행되어 실제로 수집된 결과. 자기 데이터로 계산하는 메서드를 가짐 |
@@ -58,7 +59,7 @@ flowchart LR
 android_log_bench/
   cli.py               # 실행 진입점, 전체 단계 연결
   logcat.py            # 텍스트 → LogLine
-  model.py             # Pattern, EventGroup, Scenario, Flow, CollectedScenario, CollectedFlow 등
+  model.py             # Pattern, EventGroup, Scenario, Flow, CollectedEventGroup, CollectedScenario, CollectedFlow 등
   engine.py            # LogLine + Scenario → CollectedScenario
   flow.py              # CollectedScenario + Flow → CollectedFlow
   live.py              # 실시간 수집과 연결
@@ -117,7 +118,19 @@ for collected in run(parse(raw_lines), SCENARIOS):
 
 ## 3. 클래스 다이어그램
 
-위쪽은 사람이 작성하는 **정의**이고, `CollectedScenario`와 `CollectedFlow`는 실행할 때 만들어지는 **결과**입니다.
+위쪽은 사람이 작성하는 **정의**이고, `Collected`가 붙은 클래스와 `Event`는 실행할 때 만들어지는 **결과**입니다. 정의마다 대응하는 결과가 있습니다.
+
+| 정의 | 결과 | 결과가 생기는 단위 |
+|---|---|---|
+| `Pattern` | `Event` | 일치한 로그 한 줄 |
+| `EventGroup` | `CollectedEventGroup` | `split_by` 값마다 (예: 프레임) |
+| `Scenario` | `CollectedScenario` | 구간마다 |
+| `Flow` | `CollectedFlow` | `root`마다 |
+
+```text
+정의:  Flow ┄(이름)┄> Scenario ⊃ EventGroup ⊃ Pattern
+결과:  CollectedFlow ⊃ CollectedScenario ⊃ CollectedEventGroup ⊃ Event
+```
 
 ```mermaid
 classDiagram
@@ -168,6 +181,11 @@ classDiagram
         +float timestamp
         +dict fields
     }
+    class CollectedEventGroup {
+        +str group
+        +dict events
+        +object data
+    }
     class CollectedScenario {
         +str scenario
         +str status
@@ -176,7 +194,7 @@ classDiagram
         +int start_count
         +int end_count
         +dict mid_events
-        +dict group_data
+        +dict groups
         +elapsed_ms(from_event, to_event) float
         +value(event_name, field_name) object
         +count(event_name) int
@@ -195,7 +213,10 @@ classDiagram
     Flow *-- "1..*" Link
     Link ..> Scenario : 이름으로 참조
     CollectedScenario *-- "1..*" Event
+    CollectedScenario *-- "0..*" CollectedEventGroup : groups
+    CollectedEventGroup o-- "1..*" Event : 같은 객체를 참조
     CollectedFlow o-- "1..*" CollectedScenario : 단계별 참조
+    EventGroup ..> CollectedEventGroup : engine.run
     Scenario ..> CollectedScenario : engine.run
     Flow ..> CollectedFlow : flow.join
     LogLine ..> Event : Pattern 일치 시
@@ -284,6 +305,13 @@ def calculate(metrics, collected):
     return values
 
 
+@dataclass(frozen=True)
+class CollectedEventGroup:
+    group: str
+    events: dict[str, list[Event]]  # 조립에 쓴 로그
+    data: object  # EventGroup.build의 결과
+
+
 @dataclass
 class CollectedScenario:
     scenario: str
@@ -293,7 +321,7 @@ class CollectedScenario:
     start_count: int = 1
     end_count: int = 0
     mid_events: dict[str, list[Event]] = field(default_factory=dict)  # 수집된 중간 로그
-    group_data: dict[str, list] = field(default_factory=dict)  # EventGroup별 조립 결과
+    groups: dict[str, list[CollectedEventGroup]] = field(default_factory=dict)
 
     def timestamp_of(self, event_name):
         if event_name in ("start", "end"):
@@ -385,7 +413,7 @@ def parse(raw_lines, line_counts=None):
 # engine.py
 from collections import defaultdict
 
-from .model import CollectedScenario, Event
+from .model import CollectedEventGroup, CollectedScenario, Event
 
 
 class Engine:
@@ -470,13 +498,25 @@ def finish(scenario, collected, status):
 
 def build_groups(scenario, collected):
     for group in scenario.groups:
-        fields_by_split_value = defaultdict(dict)
+        events_by_split_value = defaultdict(lambda: defaultdict(list))
         for event_name in group.mid_events:
             for event in collected.mid_events.get(f"{group.name}.{event_name}", []):
                 split_value = event.fields.get(group.split_by)
-                present_fields = {name: value for name, value in event.fields.items() if value is not None}
-                fields_by_split_value[split_value].update(present_fields)
-        collected.group_data[group.name] = [group.build(fields) for fields in fields_by_split_value.values()]
+                events_by_split_value[split_value][event_name].append(event)
+        collected.groups[group.name] = [
+            collect_group(group, dict(events)) for events in events_by_split_value.values()
+        ]
+
+
+def collect_group(group, events):
+    fields = {
+        field_name: value
+        for same_name_events in events.values()
+        for event in same_name_events
+        for field_name, value in event.fields.items()
+        if value is not None
+    }
+    return CollectedEventGroup(group.name, events, group.build(fields))
 ```
 
 #### 같은 구간이 겹칠 때
@@ -820,7 +860,7 @@ def shutter_to_saved_ms(collected_flow):
 
 def postprocess_ms_per_frame(collected_flow):  # capture에서 만든 ImageMetadata를 다른 단계의 계산에 재사용
     postprocesses = collected_flow.stages["postprocess"]
-    frames = collected_flow.stages["capture"][0].group_data["image_metadata"]
+    frames = collected_flow.stages["capture"][0].groups["image_metadata"]
     if not postprocesses or not frames:
         return None
     return round(postprocesses[0].elapsed_ms("start", "end") / len(frames), 3)
@@ -1248,6 +1288,7 @@ stateDiagram-v2
 
 ## 7. 알려진 한계
 
+- **그룹 event의 중복 출력:** `CollectedEventGroup.events`는 `mid_events`와 같은 `Event`를 참조하므로, JSONL에는 같은 로그가 두 번 나옵니다. 로그 수는 `mid_events`로 셉니다.
 - **조건부 시나리오의 실패:** `when`의 근거 로그가 찍히기 전에 끊긴 구간과 `ambiguous` 구간은 기준 시나리오에만 남습니다.
 - **집계:** 전체 촬영 수는 `capture`로만 세야 합니다. 모든 시나리오를 합하면 중복 집계됩니다.
 - **ID가 없는 중간 event와 end:** `key`를 지정한 시나리오에서는 버려집니다.
