@@ -663,6 +663,53 @@ FLOW_METRICS = {
 }
 ```
 
+#### 복잡한 metric 작성하기
+
+metric은 성능에 한정되지 않으며, 수집 결과로 계산한 부가정보나 판정(참/거짓)도 될 수 있습니다. `measure`는 수집 결과를 받아 값을 반환하는 함수라면 무엇이든 실행하므로, 계산이 복잡해져도 구조는 바뀌지 않습니다.
+
+| 복잡도 | 방법 |
+|---|---|
+| 한 줄 | lambda |
+| 조건, 반복, 예외 상황이 있음 | 일반 함수(`def`) |
+| 기준값만 다른 계산이 반복됨 | 함수를 만들어 주는 함수 |
+| 여러 metric이 같은 중간 계산을 씀 | 공통 부분을 일반 함수로 빼서 각각 호출. metric끼리 결과를 참조하면 계산 순서를 관리해야 하므로 피함 |
+
+```python
+# 복잡한 metric 예시: 기준값은 임의로 정함
+def max_frame_gap_ms(c):
+    """프레임 사이의 가장 긴 간격. 프레임이 2개 미만이면 None"""
+    ts = [e.ts for e in c.mid_events.get("image_metadata.sensor", [])]
+    if len(ts) < 2:
+        return None
+    return round(max(b - a for a, b in zip(ts, ts[1:])) * 1000, 3)
+
+
+def slower_than(a, b, limit_ms):
+    def calc(c):
+        ms = c.elapsed_ms(a, b)
+        return None if ms is None else ms > limit_ms
+    return calc
+
+
+CAPTURE_HDR_METRICS = {
+    "total_ms": lambda c: c.elapsed_ms("start", "end"),
+    "max_frame_gap_ms": max_frame_gap_ms,
+    "is_slow": slower_than("start", "end", 150),
+    "is_hdr_slow": slower_than("hdr", "end", 50),
+}
+```
+
+복잡해진 이유에 따라서는 metric 함수가 아닌 다른 곳에 두는 것이 맞습니다.
+
+| 복잡해진 이유 | 둘 곳 |
+|---|---|
+| 여러 로그를 짝짓거나 타입을 변환하는 코드가 많음 | `EventGroup.build` |
+| 촬영과 저장처럼 여러 단계의 데이터가 필요함 | `FLOW_METRICS` |
+| 평균이나 p95처럼 여러 수집 결과가 필요함 | 출력 단계의 집계 |
+| 여러 시나리오에서 같은 기본 계산을 반복함 | `CollectedScenario`의 메서드 |
+
+분기나 반복이 있는 함수에는 테스트를 하나씩 둡니다. `CollectedScenario`를 직접 만들어 넣으면 로그 없이 테스트할 수 있습니다.
+
 ### 4.7 실행과 출력
 
 출력 함수는 `(수집 결과, metric 값)` 쌍만 알면 됩니다. 엑셀은 시나리오별 시트와 `image_metadata` 시트를 두고 `request_id`로 연결합니다. 평균이나 p95 같은 집계도 출력 단계나 대시보드에서 계산합니다.
@@ -847,6 +894,7 @@ stateDiagram-v2
 - **EventGroup의 같은 필드:** 여러 로그에 있으면 `mid_events` 선언 순서상 나중 값이 남습니다. 의미가 다르면 필드 이름을 나눕니다.
 - **예약된 이름:** `start`와 `end`는 중간 event 이름으로 쓸 수 없습니다.
 - **이름 불일치:** metric 정의는 시나리오와 중간 event를 이름으로 참조합니다. 시나리오 이름이 틀리면 metric이 비고, 중간 event 이름이 틀리면 `None`이나 0이 되며 오류는 나지 않습니다. 시나리오마다 실제 로그 조각으로 결과를 확인하는 테스트가 필요합니다.
+- **metric의 예외:** metric 함수 하나에서 예외가 나면 전체 실행이 멈춥니다. 로그가 빠졌을 때는 `None`을 반환하도록 작성합니다.
 - **시각:** `epoch`은 벽시계 기준이라 시간 동기화 때 값이 튈 수 있습니다. 정밀 측정에는 `-v monotonic`이나 로그에 찍힌 소요 시간을 사용합니다.
 - **태그 미사용:** 다른 모듈이 찍은 같은 문구도 수집됩니다. `error code=`처럼 흔한 문구는 정규식을 더 구체적으로 써야 합니다.
 - **시간만으로 연결:** 조건에 맞는 후보가 모두 연결되므로 연사에서는 다른 촬영의 단계가 섞일 수 있고, 결과에 추정이라는 표시도 남지 않습니다.
