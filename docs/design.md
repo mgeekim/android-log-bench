@@ -663,6 +663,37 @@ FLOW_METRICS = {
 }
 ```
 
+#### metric이 사용하는 이름
+
+`elapsed_ms`, `value`, `count`가 받는 문자열은 대부분 클래스의 필드가 아니라 **수집을 정의할 때 붙인 이름**입니다. `"start"`와 `"end"`만 `CollectedScenario`의 실제 필드 이름입니다.
+
+| 문자열 | 정체 | 이름을 정하는 곳 |
+|---|---|---|
+| `"start"`, `"end"` | `CollectedScenario`의 필드 | 모델에 고정됨 |
+| `"hdr"` | `mid_events`의 키 | `Scenario.mid_events` |
+| `"image_metadata.sensor"` | `mid_events`의 키 (`그룹 이름.로그 이름`) | `EventGroup.name` + `EventGroup.mid_events`의 키 |
+| `"iso"` | `Event.fields`의 키 | `Pattern` 정규식의 `(?P<iso>...)` |
+
+이름은 수집 정의에서 수집 결과로 그대로 전달되고, metric은 그 이름으로 값을 찾습니다.
+
+```text
+Scenario(mid_events={"hdr": Pattern})
+    → CollectedScenario(mid_events={"hdr": [Event, ...]})
+    → c.elapsed_ms("hdr", "end")  =  c.end.ts - c.mid_events["hdr"][0].ts
+
+c.value("image_metadata.sensor", "iso", int)
+    =  int(c.mid_events["image_metadata.sensor"][0].fields["iso"])
+```
+
+이름이 틀리면 다음과 같이 됩니다. 앞의 세 경우는 실제로 로그가 없었던 것과 구분되지 않습니다.
+
+| 틀린 이름 | 결과 |
+|---|---|
+| `c.elapsed_ms("hrd", "end")` | `None` |
+| `c.count("hrd")` | `0` |
+| `c.value("hrd", "iso")` | `None` |
+| `c.value("image_metadata.sensor", "isoo")` | `KeyError`로 실행이 멈춤 |
+
 #### 복잡한 metric 작성하기
 
 metric은 성능에 한정되지 않으며, 수집 결과로 계산한 부가정보나 판정(참/거짓)도 될 수 있습니다. `measure`는 수집 결과를 받아 값을 반환하는 함수라면 무엇이든 실행하므로, 계산이 복잡해져도 구조는 바뀌지 않습니다.
@@ -893,7 +924,7 @@ stateDiagram-v2
 - **반복된 중간 event:** `elapsed_ms`와 `value`는 첫 번째 것만 사용합니다.
 - **EventGroup의 같은 필드:** 여러 로그에 있으면 `mid_events` 선언 순서상 나중 값이 남습니다. 의미가 다르면 필드 이름을 나눕니다.
 - **예약된 이름:** `start`와 `end`는 중간 event 이름으로 쓸 수 없습니다.
-- **이름 불일치:** metric 정의는 시나리오와 중간 event를 이름으로 참조합니다. 시나리오 이름이 틀리면 metric이 비고, 중간 event 이름이 틀리면 `None`이나 0이 되며 오류는 나지 않습니다. 시나리오마다 실제 로그 조각으로 결과를 확인하는 테스트가 필요합니다.
+- **이름 불일치:** metric 정의는 시나리오와 중간 event를 이름으로 참조합니다. 시나리오 이름이 틀리면 metric이 비고, 중간 event 이름이 틀리면 `None`이나 0이 되며 오류는 나지 않습니다 ([4.6](#metric이-사용하는-이름)). 시나리오마다 실제 로그 조각으로 결과를 확인하는 테스트가 필요합니다.
 - **metric의 예외:** metric 함수 하나에서 예외가 나면 전체 실행이 멈춥니다. 로그가 빠졌을 때는 `None`을 반환하도록 작성합니다.
 - **시각:** `epoch`은 벽시계 기준이라 시간 동기화 때 값이 튈 수 있습니다. 정밀 측정에는 `-v monotonic`이나 로그에 찍힌 소요 시간을 사용합니다.
 - **태그 미사용:** 다른 모듈이 찍은 같은 문구도 수집됩니다. `error code=`처럼 흔한 문구는 정규식을 더 구체적으로 써야 합니다.
