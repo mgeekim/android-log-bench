@@ -67,6 +67,41 @@ android_log_bench/
   metrics/camera.py    # 카메라 metric 정의
 ```
 
+### 파이프라인의 동작 방식
+
+파이프라인은 단계마다 있는 작은 반복문을 `yield`로 이은 것입니다. 스레드나 큐는 없습니다. 실시간 연결(`LiveJoin`)을 빼고 줄이면 다음과 같습니다.
+
+```python
+# 파이프라인의 뼈대
+for collected in run(parse(raw_lines), SCENARIOS):
+    print(collected.scenario, collected.measure(SCENARIO_METRICS.get(collected.scenario, {})))
+```
+
+`yield`는 값 하나를 넘기고 그 자리에서 멈췄다가, 다음 요청이 오면 이어서 실행합니다. 그래서 `parse`가 모두 끝난 뒤 `run`이 시작되는 것이 아니라 한 줄씩 번갈아 진행됩니다. 맨 바깥 반복문이 결과를 요청하면 `run`이 `parse`에 로그를 요청하고, 결과가 하나 완성될 때까지 이를 반복합니다.
+
+`Engine`은 아직 끝나지 않은 구간을 `open_intervals`에 두었다가 end가 들어오면 내보냅니다. 5장의 예시 로그에서 `capture`만 따라가면 다음과 같습니다.
+
+| 들어온 로그 | `Engine`이 하는 일 | 끝나지 않은 구간 | 나가는 결과 |
+|---|---|---|---|
+| `shutter clicked req=7` | 구간 7을 엶 | 7 | - |
+| `scan started` | 일치하는 패턴이 없어 버림 | 7 | - |
+| `req=7 frame=1 iso=400 exp=10000` | 구간 7에 추가 | 7 | - |
+| `shutter clicked req=8` | 구간 8을 엶 | 7, 8 | - |
+| `capture done req=7` | 구간 7을 닫음 | 8 | 촬영 7 |
+| `capture done req=8` | 구간 8을 닫음 | 없음 | 촬영 8 |
+
+상태를 가지는 곳은 두 곳뿐입니다. `Engine`은 로그를 모아 `CollectedScenario`를 만들고, `LiveJoin`은 `CollectedScenario`를 모아 `CollectedFlow`를 만듭니다. 나머지 단계는 받은 것을 바꿔서 넘기기만 합니다.
+
+#### 결과에 접근할 수 있는 시점
+
+전체 로그가 끝날 때까지 기다리지 않지만, 해당 시나리오의 데이터는 다 모여야 합니다.
+
+| 결과 | 실시간 로그 | 저장된 로그 |
+|---|---|---|
+| `CollectedScenario`와 그 metric | 구간이 끝나는 즉시. 실패는 `timeout_seconds`가 지난 뒤 | 파일을 모두 읽은 뒤 |
+| `CollectedFlow`와 그 metric | `root`의 start로부터 `wait_seconds`가 지난 뒤 | 파일을 모두 읽은 뒤 |
+| 진행 중인 구간의 중간 값 | 접근할 수 없음 | 접근할 수 없음 |
+
 ### 변경할 때 수정하는 곳
 
 | 변경 | 수정 위치 |
@@ -991,10 +1026,7 @@ flowchart LR
     M --> O["to_jsonl"]
 ```
 
-| 결과 | 나오는 시점 |
-|---|---|
-| `CollectedScenario`와 그 metric | 구간이 끝나는 즉시. 실패는 `timeout_seconds`가 지난 뒤 |
-| `CollectedFlow`와 그 metric | `root`의 start로부터 `Flow.wait_seconds`가 지난 뒤 |
+결과가 나오는 시점은 [2장](#결과에-접근할-수-있는-시점)에 있습니다.
 
 ```python
 # live.py
