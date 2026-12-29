@@ -26,7 +26,8 @@ logcat 로그에서 시나리오별 성능과 이벤트 정보를 추출해 JSON
 
 ```mermaid
 flowchart LR
-    log[logcat 텍스트] --> parse["logcat.py<br/>parse"]
+    saved[저장된 로그 파일] --> parse["logcat.py<br/>parse"]
+    device[기기의 logcat] --> adb["adb.py<br/>open_logcat"] --> parse
     parse -->|저장된 로그| run["engine.py<br/>run"]
     run -->|CollectedScenario| join["flow.py<br/>join"]
     parse -->|실시간 로그| watch["live.py<br/>watch"]
@@ -58,6 +59,8 @@ flowchart LR
 ```
 android_log_bench/
   cli.py               # 실행 진입점, 전체 단계 연결
+  config.py            # 설정 파일 읽기와 검사
+  adb.py               # adb logcat 실행, 실시간 로그 줄 공급
   logcat.py            # 텍스트 → LogLine
   model.py             # Pattern, EventGroup, Scenario, Flow, CollectedEventGroup, CollectedScenario, CollectedFlow 등
   engine.py            # LogLine + Scenario → CollectedScenario
@@ -70,7 +73,7 @@ android_log_bench/
 
 ### 파이프라인의 동작 방식
 
-파이프라인은 단계마다 있는 작은 반복문을 `yield`로 이은 것입니다. 스레드나 큐는 없습니다. 실시간 연결(`LiveJoin`)을 빼고 줄이면 다음과 같습니다.
+파이프라인은 단계마다 있는 작은 반복문을 `yield`로 이은 것입니다. 이 단계들은 모두 한 스레드에서 실행됩니다. 스레드와 큐는 실시간 로그를 큐로 받을 때 `adb.py` 안에서만 씁니다([4.8](#로그를-받는-방식)). 실시간 연결(`LiveJoin`)을 빼고 줄이면 다음과 같습니다.
 
 ```python
 # 파이프라인의 뼈대
@@ -114,6 +117,8 @@ for collected in run(parse(raw_lines), SCENARIOS):
 | 여러 시나리오에 쓰는 새 기본 계산 | `CollectedScenario`에 메서드 추가 |
 | 새 출력 형태 | `outputs.py`에 함수 추가 |
 | logcat 포맷 변경 | `logcat.py` |
+| 실시간 로그를 받는 방식 선택 | `android_log_bench.toml` |
+| 새로운 받는 방식 추가나 `adb` 옵션 변경 | `adb.py` |
 | 실행할 시나리오나 metric 묶음 변경 | `cli.py` |
 
 ## 3. 클래스 다이어그램
@@ -984,14 +989,48 @@ def to_jsonl(collected, metrics):  # 한 건을 한 줄로 출력하므로 실�
     return json.dumps(asdict(collected) | {"metrics": metrics}, ensure_ascii=False)
 ```
 
-`cli.py`가 전체 단계를 잇습니다. 파일을 지정하면 저장된 로그로, 지정하지 않으면 표준 입력을 실시간 로그로 처리합니다.
+`cli.py`가 전체 단계를 잇습니다. 파일을 지정하면 저장된 로그로, 지정하지 않으면 `adb logcat`을 직접 실행해 실시간으로 처리합니다. 로그를 받는 방식은 설정 파일에서 고릅니다([4.8](#로그를-받는-방식)).
+
+설정 파일은 실행한 폴더의 `android_log_bench.toml`이며, 없으면 기본값을 씁니다.
+
+```toml
+# android_log_bench.toml
+capture = "file"  # file, queue, queue-file 중 하나
+```
+
+```python
+# config.py
+import tomllib  # Python 3.11 이상
+
+from .adb import CAPTURE_MODES
+
+DEFAULTS = {"capture": "file"}
+
+
+def load_config(path):
+    try:
+        with open(path, "rb") as config_file:
+            config = DEFAULTS | tomllib.load(config_file)
+    except FileNotFoundError:
+        return DEFAULTS
+    if unknown := config.keys() - DEFAULTS.keys():  # 오타가 조용히 무시되지 않게 함
+        raise ValueError(f"알 수 없는 설정: {', '.join(sorted(unknown))}")
+    if config["capture"] not in CAPTURE_MODES:
+        raise ValueError(f"capture는 {', '.join(CAPTURE_MODES)} 중 하나여야 함: {config['capture']!r}")
+    return config
+```
+
+한 번만 다른 방식으로 실행할 때는 `--capture`를 지정합니다. 우선순위는 `--capture`, 설정 파일, 기본값 순서입니다.
 
 ```python
 # cli.py
 import argparse
 import sys
+import time
 from collections import Counter
 
+from .adb import CAPTURE_MODES, open_logcat
+from .config import load_config
 from .engine import run
 from .flow import join
 from .live import watch
@@ -1000,6 +1039,8 @@ from .metrics.camera import FLOW_METRICS, SCENARIO_METRICS
 from .model import CollectedFlow
 from .outputs import to_jsonl
 from .scenarios.camera import FLOWS, SCENARIOS
+
+CONFIG_PATH = "android_log_bench.toml"
 
 
 def metrics_for(collected):
@@ -1022,21 +1063,32 @@ def print_results(collected_results):
 
 def main(arguments=None):
     argument_parser = argparse.ArgumentParser(prog="android_log_bench")
-    argument_parser.add_argument("log_file", nargs="?", help="저장된 로그. 없으면 표준 입력을 실시간으로 처리")
-    log_file = argument_parser.parse_args(arguments).log_file
+    argument_parser.add_argument("log_file", nargs="?", help="저장된 로그. 없으면 adb logcat을 실행해 실시간으로 처리")
+    argument_parser.add_argument("--capture", choices=CAPTURE_MODES, help="실시간 로그를 받는 방식. 설정 파일보다 우선")
+    options = argument_parser.parse_args(arguments)
+    try:
+        capture = options.capture or load_config(CONFIG_PATH)["capture"]
+    except ValueError as error:  # TOML 문법 오류도 포함
+        argument_parser.error(f"{CONFIG_PATH}: {error}")
 
     line_counts = Counter()
+    is_disconnected = False
     try:
-        if log_file:
-            with open(log_file, encoding="utf-8", errors="replace") as raw_lines:
+        if options.log_file:
+            with open(options.log_file, encoding="utf-8", errors="replace") as raw_lines:
                 print_results(collect_saved(parse(raw_lines, line_counts)))
         else:
-            sys.stdin.reconfigure(encoding="utf-8", errors="replace")
-            print_results(watch(parse(sys.stdin, line_counts), SCENARIOS, FLOWS))
+            log_path = time.strftime("logcat-%Y%m%d-%H%M%S.log")
+            with open_logcat(capture, log_path) as (raw_lines, process):
+                if capture != "queue":
+                    print(f"원본 로그: {log_path}", file=sys.stderr)
+                print_results(watch(parse(raw_lines, line_counts), SCENARIOS, FLOWS))
+                is_disconnected = True  # 실시간 로그는 스스로 끝나지 않으므로 여기에 오면 끊긴 것
+                print(f"logcat이 끊김 (종료 코드 {process.wait()})", file=sys.stderr)
     except KeyboardInterrupt:  # 실시간 처리를 Ctrl+C로 끝내는 것은 정상
         pass
     print(f"처리한 줄 {line_counts['parsed']}, 형식이 달라 건너뛴 줄 {line_counts['skipped']}", file=sys.stderr)
-    return 0 if line_counts["parsed"] else 1
+    return 0 if line_counts["parsed"] and not is_disconnected else 1
 
 
 if __name__ == "__main__":
@@ -1047,11 +1099,14 @@ if __name__ == "__main__":
 # 저장된 로그
 python -m android_log_bench.cli capture.log > result.jsonl
 
-# 실시간 로그
-adb logcat -T 1 -v threadtime -v epoch | python -m android_log_bench.cli
+# 실시간 로그: 설정 파일의 방식으로 실행
+python -m android_log_bench.cli
+
+# 실시간 로그: 이번만 다른 방식으로 실행
+python -m android_log_bench.cli --capture queue
 ```
 
-결과는 표준 출력에, 줄 수는 표준 오류에 쓰므로 결과 파일에 섞이지 않습니다. 처리한 줄이 하나도 없으면 종료 코드 1을 반환합니다.
+결과는 표준 출력에, 줄 수는 표준 오류에 쓰므로 결과 파일에 섞이지 않습니다. 처리한 줄이 하나도 없거나 실시간 처리 중 logcat이 끊기면 종료 코드 1을 반환합니다. Ctrl+C로 끝내는 것은 정상 종료입니다.
 
 ### 4.8 실시간 처리
 
@@ -1059,7 +1114,7 @@ adb logcat -T 1 -v threadtime -v epoch | python -m android_log_bench.cli
 
 ```mermaid
 flowchart LR
-    A[adb logcat] --> P[parse] --> E["Engine.feed"]
+    A["open_logcat"] --> P[parse] --> E["Engine.feed"]
     E -->|CollectedScenario<br/>구간이 끝날 때마다| M[measure]
     E --> J["LiveJoin"]
     J -->|CollectedFlow<br/>wait_seconds가 지날 때마다| M
@@ -1126,6 +1181,99 @@ def watch(log_lines, scenarios, flows):
     for live_join in live_joins:
         yield from live_join.close()
 ```
+
+#### 로그를 받는 방식
+
+`adb logcat`의 출력을 파이프에서 바로 읽으면, 분석이 느려질 때 파이프가 차서 logcat이 막히고 심하면 연결이 끊깁니다. 그래서 중간에 버퍼를 두며, 세 방식 중 하나를 설정 파일의 `capture`로 고릅니다([4.7](#47-실행과-출력)). 어느 방식이든 `parse`에는 똑같이 로그 줄이 들어갑니다.
+
+| `capture` | 경로 | 원본 파일 | 분석이 밀릴 때 | 적합한 경우 |
+|---|---|---|---|---|
+| `file` (기본) | `adb` → 파일 → 분석 | 남음 | 디스크에 쌓임 | 대부분의 경우 |
+| `queue` | `adb` → 읽기 스레드 → 큐 → 분석 | 없음 | 메모리에 쌓임 | 디스크에 로그를 남길 수 없을 때 |
+| `queue-file` | `adb` → 읽기 스레드 → 파일에 기록 후 큐 → 분석 | 남음 | 메모리에 쌓임 | 원본이 필요하면서 `file`의 최대 약 10ms 지연도 피해야 할 때 |
+
+원본은 실행한 폴더에 `logcat-날짜-시각.log`로 저장되며, `cli.py`에 파일로 지정해 다시 분석할 수 있습니다.
+
+```python
+# adb.py
+import queue
+import subprocess
+import threading
+import time
+from contextlib import contextmanager, nullcontext
+
+LOGCAT_COMMAND = ["adb", "logcat", "-T", "1", "-v", "threadtime", "-v", "epoch"]
+CAPTURE_MODES = ("file", "queue", "queue-file")
+
+
+@contextmanager
+def open_logcat(capture, log_path):  # (로그 줄, adb 프로세스)를 넘기고, 끝나면 adb를 종료
+    if capture == "file":
+        with open(log_path, "xb") as output, open(log_path, "rb") as log_file:
+            process = subprocess.Popen(LOGCAT_COMMAND, stdout=output)
+            try:
+                yield follow(log_file, process), process
+            finally:
+                stop(process)
+        return
+
+    with open(log_path, "xb") if capture == "queue-file" else nullcontext() as output:
+        with subprocess.Popen(LOGCAT_COMMAND, stdout=subprocess.PIPE) as process:
+            # shortcut: 큐 크기에 제한이 없음, 분석이 계속 밀려 메모리가 부족해지면 file 방식을 사용
+            lines = queue.SimpleQueue()
+            reader = threading.Thread(target=read_to_queue, args=(process.stdout, lines, output))
+            reader.start()
+            try:
+                yield read_from_queue(lines), process
+            finally:
+                stop(process)
+                reader.join()
+
+
+def stop(process):
+    if process.poll() is None:
+        process.terminate()
+    process.wait()
+
+
+def follow(log_file, process):
+    partial_line = b""
+    while True:
+        has_ended = process.poll() is not None  # 읽기 전에 확인해야 마지막 로그를 놓치지 않음
+        partial_line += log_file.readline()
+        if partial_line.endswith(b"\n"):
+            yield partial_line.decode("utf-8", errors="replace")
+            partial_line = b""
+        elif has_ended:
+            return  # 잘린 마지막 줄은 버림
+        else:
+            time.sleep(0.01)
+
+
+def read_to_queue(stream, lines, output):  # 읽기 스레드에서 실행
+    end = None
+    try:
+        for line in stream:
+            if output:
+                output.write(line)
+                output.flush()
+            lines.put(line)
+    except OSError as error:  # 디스크가 가득 찬 경우 등
+        end = error
+    lines.put(end)
+
+
+def read_from_queue(lines):
+    while isinstance(line := lines.get(), bytes):
+        if line.endswith(b"\n"):  # 잘린 마지막 줄은 버림
+            yield line.decode("utf-8", errors="replace")
+    if line is not None:
+        raise line  # 읽기 스레드의 오류를 분석 쪽에 알림
+```
+
+- **끊김:** logcat이 끊기면 이미 받은 로그를 모두 처리한 뒤 이를 알립니다. 이때 마지막 `incomplete`와 `missing`은 앱의 실패가 아니라 로그를 받지 못한 것일 수 있습니다.
+- **자동 재연결 없음:** 끊긴 사이의 로그가 빠져 구간이 잘못 짝지어질 수 있으므로 다시 연결하지 않습니다.
+- **한계:** 버퍼는 일시적인 지연만 흡수합니다. 평균 분석 속도가 로그 유입 속도보다 느리면 어느 방식이든 결과가 계속 늦어집니다.
 
 #### `wait_seconds` 정하기
 
@@ -1274,7 +1422,8 @@ stateDiagram-v2
 | 실패한 구간도 결과로 남김 | 실패가 빠지면 성능 통계가 실제보다 좋아 보임 |
 | 수집과 metric을 완전히 분리 | 수집 결과는 사실이고 metric은 해석이라 바뀌는 시점이 다름. 시나리오를 고치지 않고 metric을 추가하거나 다시 계산할 수 있음 |
 | 실시간 처리를 ReactiveX가 아닌 제너레이터로 구성 | 구간 구분과 연결 규칙은 어차피 직접 작성해야 하고, 로그의 시각만 기준으로 삼아 저장된 로그와 같은 결과를 냄. 여러 기기의 로그를 합치거나 구독하는 화면이 여러 개가 되면 다시 검토 |
-| 파이프라인을 `Stage` 같은 공통 클래스 없이 함수 호출로 연결 | 확장성은 단계 사이의 데이터 형식(`LogLine`, `CollectedScenario`, `CollectedFlow`)과 정의의 분리에서 나옴. 새 단계는 같은 형식을 주고받는 제너레이터로 끼워 넣을 수 있고, 단계마다 입출력 타입이 달라 공통 클래스로 감싸도 순서를 자유롭게 바꿀 수 없음. 느린 출력이 로그 수신을 막거나, 단계 구성을 코드 수정 없이 바꿔야 하면 다시 검토 |
+| 파이프라인을 `Stage` 같은 공통 클래스 없이 함수 호출로 연결 | 확장성은 단계 사이의 데이터 형식(`LogLine`, `CollectedScenario`, `CollectedFlow`)과 정의의 분리에서 나옴. 새 단계는 같은 형식을 주고받는 제너레이터로 끼워 넣을 수 있고, 단계마다 입출력 타입이 달라 공통 클래스로 감싸도 순서를 자유롭게 바꿀 수 없음. 단계 구성을 코드 수정 없이 바꿔야 하면 다시 검토 |
+| 실시간 로그를 받는 방식을 `file`, `queue`, `queue-file` 중에서 고르게 하고 기본은 `file` | 분석이 느려도 logcat이 막히지 않아야 함. `file`은 스레드 없이 원본을 남기고, 분석이 밀려도 메모리를 쓰지 않음 |
 | 실시간 `Flow`는 `wait_seconds`까지 기다린 뒤 확정 | 단계가 몇 번 일어날지 모르므로, 빨리 확정하면 나머지를 놓쳐 틀린 값이 나옴 |
 | 기본 계산은 `CollectedScenario`에, metric 정의는 밖에 둠 | 자기 데이터만 쓰는 계산은 재사용하고, 특정 시나리오의 지식은 공통 클래스에 넣지 않음 |
 | 단계를 하나의 긴 구간이 아닌 `Flow`로 연결 | 비동기 단계는 서로 겹치고 ID도 달라질 수 있음 |
@@ -1302,7 +1451,9 @@ stateDiagram-v2
 - **실시간에서 로그가 멈춘 경우:** 시간은 로그가 들어올 때만 흐릅니다. 로그가 끊기면 `timeout`과 `CollectedFlow`가 나오지 않으므로, 필요하면 타이머에서 `tick`을 호출해야 합니다.
 - **실시간 연결의 범위:** `root`보다 먼저 시작한 단계는 확정 전에 버려집니다. 그런 단계가 있으면 저장된 로그를 `join`으로 처리합니다.
 - **건너뛴 줄 수:** 실행이 끝날 때만 표시하므로, 실시간 처리 중에는 형식이 달라 결과가 비는 것을 바로 알 수 없습니다.
-- **실시간 강제 종료:** 입력이 끝나지 않고 프로세스가 중단되면 진행 중이던 구간과 확정 전의 흐름은 출력되지 않습니다.
+- **실시간 강제 종료:** Ctrl+C 등으로 중단하면 진행 중이던 구간과 확정 전의 흐름은 출력되지 않습니다.
+- **원본 로그 파일:** `file`과 `queue-file`의 원본은 자동으로 지우거나 나누지 않습니다. 디스크가 가득 차면 수집이 중단되고, 로그에 개인정보가 있으면 파일에도 남습니다.
+- **여러 기기:** `adb`에 기기를 지정하지 않으므로, 여러 대가 연결되어 있으면 환경 변수 `ANDROID_SERIAL`로 골라야 합니다.
 - **영역 추가:** `cli.py`가 카메라 정의를 직접 import하므로, 다른 영역을 추가하려면 영역별 정의를 합치거나 인자로 선택하도록 `cli.py`를 고쳐야 합니다.
 - **여러 형태로 동시에 출력:** `print_results`는 JSONL만 출력하고, 결과 제너레이터는 한 번만 순회할 수 있습니다. 엑셀 등을 함께 내보내려면 결과 하나를 여러 출력 함수에 넘기도록 고쳐야 합니다.
 - **시각:** `epoch`은 벽시계 기준이라 시간 동기화 때 값이 튈 수 있습니다. 정밀 측정에는 `-v monotonic`이나 로그에 찍힌 소요 시간을 사용합니다.
