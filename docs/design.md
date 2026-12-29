@@ -28,21 +28,15 @@ logcat 로그에서 시나리오별 성능과 이벤트 정보를 추출해 JSON
 flowchart LR
     saved[저장된 로그 파일] --> parse["logcat.py<br/>parse"]
     device[기기의 logcat] --> adb["adb.py<br/>open_logcat"] --> parse
-    parse -->|저장된 로그| run["engine.py<br/>run"]
-    run -->|CollectedScenario| join["flow.py<br/>join"]
-    parse -->|실시간 로그| watch["live.py<br/>watch"]
-    run -->|CollectedScenario| measure
-    join -->|CollectedFlow| measure
+    parse --> watch["live.py<br/>watch"]
     watch -->|CollectedScenario, CollectedFlow| measure
-    collection["scenarios/*.py<br/>Scenario, EventGroup, Flow 정의"] -.-> run
-    collection -.-> join
-    collection -.-> watch
+    collection["scenarios/*.py<br/>Scenario, EventGroup, Flow 정의"] -.-> watch
     metrics["metrics/*.py<br/>metric 정의"] -.-> measure
     measure -->|수집 결과 + metric 값| outputs["outputs.py"]
     outputs --> result[JSONL / 엑셀 / 대시보드]
 ```
 
-저장된 로그와 실시간 로그는 수집과 연결을 실행하는 방식만 다르고, 정의와 나머지 단계는 같습니다. `cli.py`가 전체 단계를 잇습니다.
+저장된 로그와 실시간 로그는 로그 줄을 가져오는 곳만 다르고, `parse`부터는 같은 코드로 처리합니다. 저장된 로그에도 끝나지 않은 촬영이 있을 수 있어 따로 다룰 이유가 없습니다. `cli.py`가 전체 단계를 잇습니다.
 
 | 요소 | 책임 |
 |---|---|
@@ -65,7 +59,7 @@ android_log_bench/
   model.py             # Pattern, EventGroup, Scenario, Flow, CollectedEventGroup, CollectedScenario, CollectedFlow 등
   engine.py            # LogLine + Scenario → CollectedScenario
   flow.py              # CollectedScenario + Flow → CollectedFlow
-  live.py              # 실시간 수집과 연결
+  live.py              # 로그를 읽으며 수집과 연결을 실행
   outputs.py           # 결과 → JSONL 등
   scenarios/camera.py  # 카메라 수집 정의
   metrics/camera.py    # 카메라 metric 정의
@@ -73,15 +67,15 @@ android_log_bench/
 
 ### 파이프라인의 동작 방식
 
-파이프라인은 단계마다 있는 작은 반복문을 `yield`로 이은 것입니다. 이 단계들은 모두 한 스레드에서 실행됩니다. 스레드와 큐는 실시간 로그를 큐로 받을 때 `adb.py` 안에서만 씁니다([4.8](#로그를-받는-방식)). 실시간 연결(`LiveJoin`)을 빼고 줄이면 다음과 같습니다.
+파이프라인은 단계마다 있는 작은 반복문을 `yield`로 이은 것입니다. 이 단계들은 모두 한 스레드에서 실행됩니다. 스레드와 큐는 실시간 로그를 큐로 받을 때 `adb.py` 안에서만 씁니다([4.8](#로그를-받는-방식)). 줄이면 다음과 같습니다.
 
 ```python
 # 파이프라인의 뼈대
-for collected in run(parse(raw_lines), SCENARIOS):
-    print(collected.scenario, collected.measure(SCENARIO_METRICS.get(collected.scenario, {})))
+for collected in watch(parse(raw_lines), SCENARIOS, FLOWS):
+    print(to_jsonl(collected, collected.measure(metrics_for(collected))))
 ```
 
-`yield`는 값 하나를 넘기고 그 자리에서 멈췄다가, 다음 요청이 오면 이어서 실행합니다. 그래서 `parse`가 모두 끝난 뒤 `run`이 시작되는 것이 아니라 한 줄씩 번갈아 진행됩니다. 맨 바깥 반복문이 결과를 요청하면 `run`이 `parse`에 로그를 요청하고, 결과가 하나 완성될 때까지 이를 반복합니다.
+`yield`는 값 하나를 넘기고 그 자리에서 멈췄다가, 다음 요청이 오면 이어서 실행합니다. 그래서 `parse`가 모두 끝난 뒤 `watch`가 시작되는 것이 아니라 한 줄씩 번갈아 진행됩니다. 맨 바깥 반복문이 결과를 요청하면 `watch`가 `parse`에 로그를 요청하고, 결과가 하나 완성될 때까지 이를 반복합니다.
 
 `Engine`은 아직 끝나지 않은 구간을 `open_intervals`에 두었다가 end가 들어오면 내보냅니다. 5장의 예시 로그에서 `capture`만 따라가면 다음과 같습니다.
 
@@ -98,13 +92,16 @@ for collected in run(parse(raw_lines), SCENARIOS):
 
 #### 결과에 접근할 수 있는 시점
 
-전체 로그가 끝날 때까지 기다리지 않지만, 해당 시나리오의 데이터는 다 모여야 합니다.
+해당 시나리오의 데이터가 다 모여야 결과가 나옵니다. `CollectedFlow`는 [확정 기준](#flow를-확정하는-기준)에 따라 다릅니다.
 
-| 결과 | 실시간 로그 | 저장된 로그 |
-|---|---|---|
-| `CollectedScenario`와 그 metric | 구간이 끝나는 즉시. 실패는 `timeout_seconds`가 지난 뒤 | 파일을 모두 읽은 뒤 |
-| `CollectedFlow`와 그 metric | `root`의 start로부터 `wait_seconds`가 지난 뒤 | 파일을 모두 읽은 뒤 |
-| 진행 중인 구간의 중간 값 | 접근할 수 없음 | 접근할 수 없음 |
+| 결과 | 나오는 시점 |
+|---|---|
+| `CollectedScenario`와 그 metric | 구간이 끝나는 즉시. 실패는 `timeout_seconds`가 지난 뒤 |
+| `CollectedFlow`와 그 metric (`wait`) | `root`의 start로부터 `wait_seconds`가 지난 뒤 |
+| `CollectedFlow`와 그 metric (`event`) | 종료 이벤트가 찍힐 때 |
+| 진행 중인 구간의 중간 값 | 접근할 수 없음 |
+
+로그가 끝나면 남은 결과를 모두 내보냅니다.
 
 ### 변경할 때 수정하는 곳
 
@@ -118,6 +115,8 @@ for collected in run(parse(raw_lines), SCENARIOS):
 | 새 출력 형태 | `outputs.py`에 함수 추가 |
 | logcat 포맷 변경 | `logcat.py` |
 | 실시간 로그를 받는 방식 선택 | `android_log_bench.toml` |
+| `Flow`를 확정하는 기준 선택 | `android_log_bench.toml` |
+| 종료 이벤트의 로그 문구 | 해당 `Flow.closed_by` |
 | 새로운 받는 방식 추가나 `adb` 옵션 변경 | `adb.py` |
 | 실행할 시나리오나 metric 묶음 변경 | `cli.py` |
 
@@ -173,6 +172,8 @@ classDiagram
         +tuple links
         +Callable when
         +float wait_seconds
+        +Pattern closed_by
+        +scenario_names() set
     }
     class LogLine {
         +float timestamp
@@ -217,6 +218,7 @@ classDiagram
         +str flow
         +dict stages
         +list missing
+        +unfinished_stages() dict
         +measure(metrics) dict
     }
 
@@ -230,9 +232,9 @@ classDiagram
     CollectedScenario *-- "0..*" CollectedEventGroup : groups
     CollectedEventGroup o-- "1..*" Event : 같은 객체를 참조
     CollectedFlow o-- "1..*" CollectedScenario : 단계별 참조
-    EventGroup ..> CollectedEventGroup : engine.run
-    Scenario ..> CollectedScenario : engine.run
-    Flow ..> CollectedFlow : flow.join
+    EventGroup ..> CollectedEventGroup : Engine
+    Scenario ..> CollectedScenario : Engine
+    Flow ..> CollectedFlow : LiveJoin
     LogLine ..> Event : Pattern 일치 시
 ```
 
@@ -250,7 +252,7 @@ from enum import StrEnum
 
 @dataclass(frozen=True)
 class Pattern:
-    logcat_tags: tuple[str, ...]  # 기본은 기록용이며 run(match_tags=True)일 때만 매칭에 사용
+    logcat_tags: tuple[str, ...]  # 기본은 기록용이며 watch(match_tags=True)일 때만 매칭에 사용
     regex: str
 
     def search(self, message: str) -> dict[str, str] | None:
@@ -301,7 +303,16 @@ class Flow:
     root: str
     links: tuple[Link, ...]  # 앞 단계부터 순서대로 선언
     when: Callable[["CollectedFlow"], bool] | None = None
-    wait_seconds: float = 60.0  # 실시간에서 root의 start부터 이 시간이 지나면 확정
+    wait_seconds: float = 60.0  # FlowConfirm.WAIT: root의 start부터 이 시간이 지나면 확정
+    closed_by: Pattern | None = None  # FlowConfirm.EVENT: 이 로그가 찍히면 모두 확정. 없으면 로그가 끝날 때
+
+    def scenario_names(self):
+        return {self.root, *(link.destination for link in self.links)}
+
+
+class FlowConfirm(StrEnum):
+    WAIT = "wait"
+    EVENT = "event"
 
 
 @dataclass(frozen=True)
@@ -379,6 +390,14 @@ class CollectedFlow:
     stages: dict[str, list[CollectedScenario]]
     missing: list[str]
 
+    def unfinished_stages(self):  # 단계 이름 -> 끝나지 않은 이유
+        unfinished = {stage_name: "missing" for stage_name in self.missing}
+        for stage_name, stage in self.stages.items():
+            for collected in stage:
+                if collected.status in (IntervalStatus.TIMEOUT, IntervalStatus.INCOMPLETE):
+                    unfinished[stage_name] = collected.status.value
+        return unfinished
+
     def measure(self, metrics):
         if any(collected.status is not IntervalStatus.OK for stage in self.stages.values() for collected in stage):
             return {}
@@ -454,6 +473,11 @@ class Engine:
             if pattern
         ]
 
+    def search(self, pattern, log_line):
+        if self.match_tags and log_line.tag not in pattern.logcat_tags:
+            return None
+        return pattern.search(log_line.message)
+
     def tick(self, current_timestamp):
         for interval_id, (scenario, unfinished) in list(self.open_intervals.items()):
             while unfinished and current_timestamp - unfinished[0].start.timestamp > scenario.timeout_seconds:
@@ -464,9 +488,7 @@ class Engine:
     def feed(self, log_line):
         yield from self.tick(log_line.timestamp)
         for scenario, event_name, pattern in self.scenario_patterns:
-            if self.match_tags and log_line.tag not in pattern.logcat_tags:
-                continue
-            fields = pattern.search(log_line.message)
+            fields = self.search(pattern, log_line)
             if fields is None:
                 continue
             event = Event(log_line.timestamp, fields)
@@ -498,17 +520,12 @@ class Engine:
                     status = IntervalStatus.OK if is_certain else IntervalStatus.AMBIGUOUS
                     yield from finish(scenario, collected, status)
 
-    def close(self):
-        for scenario, unfinished in self.open_intervals.values():
-            for collected in unfinished:
-                yield from finish(scenario, collected, IntervalStatus.INCOMPLETE)
-
-
-def run(log_lines, scenarios, match_tags=False):
-    engine = Engine(scenarios, match_tags)
-    for log_line in log_lines:
-        yield from engine.feed(log_line)
-    yield from engine.close()
+    def close(self, scenario_names=None):  # 이름을 주면 그 시나리오만 닫음
+        for interval_id, (scenario, unfinished) in list(self.open_intervals.items()):
+            if scenario_names is None or scenario.name in scenario_names:
+                del self.open_intervals[interval_id]
+                for collected in unfinished:
+                    yield from finish(scenario, collected, IntervalStatus.INCOMPLETE)
 
 
 def finish(scenario, collected, status):
@@ -591,8 +608,6 @@ def collect_group(group, events):
 
 ```python
 # flow.py
-from collections import defaultdict
-
 from .model import CollectedFlow
 
 
@@ -636,19 +651,11 @@ def connect_stages(flow, root, collected_by_scenario):
     collected_flow = CollectedFlow(flow.name, stages, missing)
     return None if flow.when and not flow.when(collected_flow) else collected_flow
 
-
-def join(flow, collected_scenarios):
-    collected_by_scenario = defaultdict(list)
-    for collected in collected_scenarios:
-        collected_by_scenario[collected.scenario].append(collected)
-    for root in collected_by_scenario[flow.root]:
-        if collected_flow := connect_stages(flow, root, collected_by_scenario):
-            yield collected_flow
 ```
 
 #### 연결 과정
 
-`join`은 로그를 읽는 중이 아니라 **모든 `CollectedScenario`가 만들어진 뒤** 연결합니다. 실시간으로 연결하는 방법은 [4.8장](#48-실시간-처리)에 있습니다. 다음 가상 로그로 과정을 따라가 봅니다. 시나리오 `upload`, `file_to_job`, `convert`는 아래 [연결 단서의 위치](#연결-단서의-위치)의 예시와 같습니다.
+뒤 단계의 결과가 아직 나오지 않았을 수 있으므로, `LiveJoin`은 `CollectedScenario`를 모아 두었다가 [확정 기준](#flow를-확정하는-기준)에 이르면 `connect_stages`로 연결합니다. 다음 가상 로그로 과정을 따라가 봅니다. 시나리오 `upload`, `file_to_job`, `convert`는 아래 [연결 단서의 위치](#연결-단서의-위치)의 예시와 같습니다.
 
 ```text
 1.000  1  1 I Uploader: upload begin file=1
@@ -659,7 +666,7 @@ def join(flow, collected_scenarios):
 1.900  1  1 I Converter: convert end job=11
 ```
 
-**1단계: 로그 → `CollectedScenario` (`engine.run`).** 각 시나리오가 서로를 모른 채 따로 수집합니다.
+**1단계: 로그 → `CollectedScenario` (`Engine`).** 각 시나리오가 서로를 모른 채 따로 수집합니다.
 
 | `CollectedScenario` | start | 가진 ID | 상태 |
 |---|---|---|---|
@@ -670,7 +677,7 @@ def join(flow, collected_scenarios):
 
 "가진 ID"는 `field_values()`가 start, end, 중간 event(`EventGroup` 포함)에서 모은 값의 집합입니다. 그래서 단서가 구간의 어느 줄에 있든 연결 방법은 같습니다.
 
-**2단계: `CollectedScenario` → `CollectedFlow` (`flow.join`).** `root`의 `CollectedScenario`마다 `CollectedFlow`를 하나 만들고 `links`를 선언 순서대로 처리합니다.
+**2단계: `CollectedScenario` → `CollectedFlow` (`connect_stages`).** `root`의 `CollectedScenario`마다 `CollectedFlow`를 하나 만들고 `links`를 선언 순서대로 처리합니다.
 
 ```python
 Flow("example", root="upload", links=(
@@ -865,6 +872,7 @@ PHOTO_FLOW = Flow(
         Link("capture", "postprocess", match=(same_id("request_id"), starts_within(10))),
         Link("postprocess", "save", match=(same_id("postprocess_id"), starts_within(30))),
     ),
+    closed_by=Pattern(("CameraService",), r"camera closed"),
 )
 
 SCENARIOS = [CAPTURE, CAPTURE_HDR, POSTPROCESS, SAVE, CAMERA_ERROR]
@@ -1008,13 +1016,14 @@ def to_jsonl(collected, metrics):  # 한 건을 한 줄로 출력하므로 실�
     return json.dumps(asdict(collected) | {"metrics": metrics}, ensure_ascii=False)
 ```
 
-`cli.py`가 전체 단계를 잇습니다. 파일을 지정하면 저장된 로그로, 지정하지 않으면 `adb logcat`을 직접 실행해 실시간으로 처리합니다. 로그를 받는 방식은 설정 파일에서 고릅니다([4.8](#로그를-받는-방식)).
+`cli.py`가 전체 단계를 잇습니다. 파일을 지정하면 저장된 로그로, 지정하지 않으면 `adb logcat`을 직접 실행해 실시간으로 처리합니다. 로그를 받는 방식([4.8](#로그를-받는-방식))과 `Flow`를 확정하는 기준([4.8](#flow를-확정하는-기준))은 설정 파일에서 고릅니다.
 
 설정 파일은 실행한 폴더의 `android_log_bench.toml`이며, 없으면 기본값을 씁니다.
 
 ```toml
 # android_log_bench.toml
-capture = "file"  # file, queue, queue-file 중 하나
+capture = "file"       # 실시간 로그를 받는 방식: file, queue, queue-file
+flow_confirm = "wait"  # Flow를 확정하는 기준: wait, event
 ```
 
 ```python
@@ -1022,8 +1031,9 @@ capture = "file"  # file, queue, queue-file 중 하나
 import tomllib  # Python 3.11 이상
 
 from .adb import CaptureMode
+from .model import FlowConfirm
 
-DEFAULTS = {"capture": CaptureMode.FILE}
+DEFAULTS = {"capture": CaptureMode.FILE, "flow_confirm": FlowConfirm.WAIT}
 
 
 def load_config(path):
@@ -1034,13 +1044,16 @@ def load_config(path):
         return DEFAULTS
     if unknown := config.keys() - DEFAULTS.keys():  # 오타가 조용히 무시되지 않게 함
         raise ValueError(f"알 수 없는 설정: {', '.join(sorted(unknown))}")
-    try:
-        return config | {"capture": CaptureMode(config["capture"])}  # 문자열은 여기서 enum으로 바꿈
-    except ValueError:
-        raise ValueError(f"capture는 {', '.join(CaptureMode)} 중 하나여야 함: {config['capture']!r}") from None
+    for name, default in DEFAULTS.items():
+        choices = type(default)
+        try:
+            config[name] = choices(config[name])  # 문자열은 여기서 enum으로 바꿈
+        except ValueError:
+            raise ValueError(f"{name}는 {', '.join(choices)} 중 하나여야 함: {config[name]!r}") from None
+    return config
 ```
 
-한 번만 다른 방식으로 실행할 때는 `--capture`를 지정합니다. 우선순위는 `--capture`, 설정 파일, 기본값 순서입니다.
+로그를 받는 방식을 한 번만 바꿀 때는 `--capture`를 지정합니다. 우선순위는 `--capture`, 설정 파일, 기본값 순서입니다.
 
 ```python
 # cli.py
@@ -1051,8 +1064,6 @@ from collections import Counter
 
 from .adb import CaptureMode, open_logcat
 from .config import load_config
-from .engine import run
-from .flow import join
 from .live import watch
 from .logcat import parse
 from .metrics.camera import FLOW_METRICS, SCENARIO_METRICS
@@ -1069,16 +1080,12 @@ def metrics_for(collected):
     return SCENARIO_METRICS.get(collected.scenario, {})
 
 
-def collect_saved(log_lines):
-    collected_scenarios = list(run(log_lines, SCENARIOS))
-    yield from collected_scenarios
-    for flow in FLOWS:
-        yield from join(flow, collected_scenarios)
-
-
 def print_results(collected_results):
     for collected in collected_results:
         print(to_jsonl(collected, collected.measure(metrics_for(collected))), flush=True)
+        if isinstance(collected, CollectedFlow) and (unfinished := collected.unfinished_stages()):
+            root = collected.stages[next(iter(collected.stages))][0]
+            print(f"끝나지 않음: {collected.flow} {root.start.fields} {unfinished}", file=sys.stderr)
 
 
 def main(arguments=None):
@@ -1087,22 +1094,26 @@ def main(arguments=None):
     argument_parser.add_argument("--capture", choices=[mode.value for mode in CaptureMode], help="실시간 로그를 받는 방식. 설정 파일보다 우선")
     options = argument_parser.parse_args(arguments)
     try:
-        capture = CaptureMode(options.capture) if options.capture else load_config(CONFIG_PATH)["capture"]
+        config = load_config(CONFIG_PATH)
     except ValueError as error:  # TOML 문법 오류도 포함
         argument_parser.error(f"{CONFIG_PATH}: {error}")
+    capture = CaptureMode(options.capture) if options.capture else config["capture"]
+
+    def process_lines(raw_lines):
+        print_results(watch(parse(raw_lines, line_counts), SCENARIOS, FLOWS, config["flow_confirm"]))
 
     line_counts = Counter()
     is_disconnected = False
     try:
         if options.log_file:
             with open(options.log_file, encoding="utf-8", errors="replace") as raw_lines:
-                print_results(collect_saved(parse(raw_lines, line_counts)))
+                process_lines(raw_lines)
         else:
             log_path = time.strftime("logcat-%Y%m%d-%H%M%S.log")
             with open_logcat(capture, log_path) as (raw_lines, process):
                 if capture is not CaptureMode.QUEUE:
                     print(f"원본 로그: {log_path}", file=sys.stderr)
-                print_results(watch(parse(raw_lines, line_counts), SCENARIOS, FLOWS))
+                process_lines(raw_lines)
                 is_disconnected = True  # 실시간 로그는 스스로 끝나지 않으므로 여기에 오면 끊긴 것
                 print(f"logcat이 끊김 (종료 코드 {process.wait()})", file=sys.stderr)
     except KeyboardInterrupt:  # 실시간 처리를 Ctrl+C로 끝내는 것은 정상
@@ -1126,18 +1137,18 @@ python -m android_log_bench.cli
 python -m android_log_bench.cli --capture queue
 ```
 
-결과는 표준 출력에, 줄 수는 표준 오류에 쓰므로 결과 파일에 섞이지 않습니다. 처리한 줄이 하나도 없거나 실시간 처리 중 logcat이 끊기면 종료 코드 1을 반환합니다. Ctrl+C로 끝내는 것은 정상 종료입니다.
+결과는 표준 출력에, 끝나지 않은 `Flow`의 알림과 줄 수는 표준 오류에 쓰므로 결과 파일에 섞이지 않습니다. 처리한 줄이 하나도 없거나 실시간 처리 중 logcat이 끊기면 종료 코드 1을 반환합니다. Ctrl+C로 끝내는 것은 정상 종료입니다.
 
 ### 4.8 실시간 처리
 
-로그가 들어오는 동안 수집, 연결, 계산을 함께 합니다. 수집 정의, metric 정의, `Link` 조건은 저장된 로그와 똑같이 사용합니다.
+로그가 들어오는 동안 수집, 연결, 계산을 함께 합니다. 저장된 로그도 `watch`로 처리하므로, 같은 로그와 설정이면 실시간 결과와 재분석 결과가 같습니다.
 
 ```mermaid
 flowchart LR
-    A["open_logcat"] --> P[parse] --> E["Engine.feed"]
+    A["open_logcat<br/>또는 저장된 파일"] --> P[parse] --> E["Engine.feed"]
     E -->|CollectedScenario<br/>구간이 끝날 때마다| M[measure]
     E --> J["LiveJoin"]
-    J -->|CollectedFlow<br/>wait_seconds가 지날 때마다| M
+    J -->|CollectedFlow<br/>확정 기준에 이를 때마다| M
     M --> O["to_jsonl"]
 ```
 
@@ -1149,6 +1160,7 @@ from collections import defaultdict
 
 from .engine import Engine
 from .flow import connect_stages
+from .model import FlowConfirm
 
 
 class LiveJoin:
@@ -1176,15 +1188,18 @@ class LiveJoin:
         return confirmed_flows
 
     def close(self):
-        return self.confirm(self.waiting_roots)
+        confirmed_flows = self.confirm(self.waiting_roots)
+        self.waiting_roots = []
+        self.collected_by_scenario.clear()
+        return confirmed_flows
 
     def confirm(self, roots):
         connected_flows = [connect_stages(self.flow, root, self.collected_by_scenario) for root in roots]
         return [collected_flow for collected_flow in connected_flows if collected_flow]
 
 
-def watch(log_lines, scenarios, flows):
-    engine = Engine(scenarios)
+def watch(log_lines, scenarios, flows, confirm_by=FlowConfirm.WAIT, match_tags=False):
+    engine = Engine(scenarios, match_tags)
     live_joins = [LiveJoin(flow) for flow in flows]
 
     def add_to_joins(collected_scenarios):
@@ -1196,7 +1211,13 @@ def watch(log_lines, scenarios, flows):
     for log_line in log_lines:
         yield from add_to_joins(engine.feed(log_line))
         for live_join in live_joins:
-            yield from live_join.tick(log_line.timestamp)
+            flow = live_join.flow
+            if confirm_by is FlowConfirm.WAIT:
+                yield from live_join.tick(log_line.timestamp)
+            elif flow.closed_by and engine.search(flow.closed_by, log_line) is not None:
+                # 진행 중인 구간도 incomplete로 꺼내야 끝나지 않은 단계로 알릴 수 있음
+                yield from add_to_joins(engine.close(flow.scenario_names()))
+                yield from live_join.close()
     yield from add_to_joins(engine.close())
     for live_join in live_joins:
         yield from live_join.close()
@@ -1301,9 +1322,28 @@ def read_from_queue(lines):
 - **자동 재연결 없음:** 끊긴 사이의 로그가 빠져 구간이 잘못 짝지어질 수 있으므로 다시 연결하지 않습니다.
 - **한계:** 버퍼는 일시적인 지연만 흡수합니다. 평균 분석 속도가 로그 유입 속도보다 느리면 어느 방식이든 결과가 계속 늦어집니다.
 
+#### Flow를 확정하는 기준
+
+설정 파일의 `flow_confirm`으로 고릅니다.
+
+| `flow_confirm` | 확정하는 시점 | 적합한 경우 |
+|---|---|---|
+| `wait` (기본) | `root`마다 `wait_seconds`가 지났을 때 | 촬영마다 결과를 이어서 보고 싶을 때 |
+| `event` | `Flow.closed_by` 로그가 찍혔을 때 한꺼번에 | 카메라를 닫을 때 끝나지 않은 촬영을 확인하고 싶을 때 |
+
+어느 기준이든 끝나지 않은 단계가 있으면 표준 오류로 알리고, 결과에도 `missing`과 `status`로 남깁니다. 다음은 촬영 8의 셔터만 찍히고 카메라가 닫힌 경우입니다.
+
+```text
+끝나지 않음: photo {'request_id': '8'} {'postprocess': 'missing', 'save': 'missing', 'capture': 'incomplete'}
+```
+
+- **종료 로그의 순서:** `event`는 종료 로그 뒤에 끝난 단계를 연결하지 않습니다. 카메라를 닫은 뒤에도 후처리나 저장이 계속되면 정상 촬영이 끝나지 않은 것으로 나오므로, 그 작업들이 모두 끝난 뒤 찍히는 로그를 `closed_by`로 써야 합니다.
+- **종료 로그가 없을 때:** `closed_by`가 없거나 찍히지 않으면 로그가 끝날 때 확정합니다. 그때까지 결과를 메모리에 모아 둡니다.
+- **제한 시간:** `event`에서도 구간의 `timeout_seconds`는 그대로 적용됩니다. 넘긴 구간은 `timeout`으로 남아 종료할 때 함께 알립니다.
+
 #### `wait_seconds` 정하기
 
-실시간에서는 다음 단계의 로그가 아직 안 온 것인지, 영영 안 올 것인지 알 수 없습니다. 한 단계가 몇 번 일어나는지도 모르므로, 단계가 모두 채워져도 바로 확정하지 않고 `wait_seconds`까지 기다립니다.
+`flow_confirm`이 `wait`일 때만 씁니다. 로그를 읽는 도중에는 다음 단계의 로그가 아직 안 온 것인지, 영영 안 올 것인지 알 수 없습니다. 한 단계가 몇 번 일어나는지도 모르므로, 단계가 모두 채워져도 바로 확정하지 않고 `wait_seconds`까지 기다립니다.
 
 - `wait_seconds`는 `root`의 start부터 **마지막 단계가 끝날 때까지** 걸리는 시간보다 길어야 합니다. 짧으면 늦게 끝난 단계가 `missing`이 되거나 빠집니다.
 - 실패한 단계도 `timeout`으로 연결하려면 그 단계의 `timeout_seconds`까지 포함해야 합니다.
@@ -1385,7 +1425,7 @@ sequenceDiagram
 
 ### 5.2 비동기 단계 연결
 
-`Flow`는 로그를 다 읽은 뒤 `CollectedScenario`끼리 연결하므로, 단계가 서로 겹치거나 촬영이 끝난 뒤에 진행되어도 됩니다.
+`Flow`는 확정 기준에 이른 뒤 `CollectedScenario`끼리 연결하므로, 단계가 서로 겹치거나 촬영이 끝난 뒤에 진행되어도 됩니다.
 
 ```mermaid
 sequenceDiagram
@@ -1393,7 +1433,7 @@ sequenceDiagram
     participant C as 촬영
     participant P as 후처리
     participant S as 저장
-    participant J as flow.join
+    participant J as LiveJoin
 
     U->>C: 셔터 (request_id=7)
     C-)P: 인계 (request_id=7, postprocess_id=31)
@@ -1422,8 +1462,8 @@ stateDiagram-v2
     overlapped --> ambiguous: end 수와 start 수가 같아짐
     opened --> timeout: 제한 시간 초과
     overlapped --> timeout: 제한 시간 초과
-    opened --> incomplete: 로그 끝
-    overlapped --> incomplete: 로그 끝
+    opened --> incomplete: 로그 끝, 종료 이벤트
+    overlapped --> incomplete: 로그 끝, 종료 이벤트
     ok --> [*]
     ambiguous --> [*]
     timeout --> [*]
@@ -1435,7 +1475,7 @@ stateDiagram-v2
 | `ok` | 정상적으로 닫힘 | 계산함 |
 | `ambiguous` | 겹친 구간을 구분할 수 없음. 겹친 수는 `start_count`에 남음 | 계산하지 않음 |
 | `timeout` | 제한 시간 안에 end가 없음 | 계산하지 않음 |
-| `incomplete` | end 전에 로그가 끝남 | 계산하지 않음 |
+| `incomplete` | end 전에 로그가 끝나거나 종료 이벤트가 찍힘 | 계산하지 않음 |
 
 ## 6. 설계 결정
 
@@ -1447,14 +1487,15 @@ stateDiagram-v2
 | 겹치면 기본적으로 추정하지 않고 `ambiguous`로 표시. 순서가 보장되는 시나리오만 `ends_in_order`로 짝지음 | 잘못된 값이 `ok`로 통계에 섞이는 것보다 측정을 포기하는 편이 안전함 |
 | 실패한 구간도 결과로 남김 | 실패가 빠지면 성능 통계가 실제보다 좋아 보임 |
 | 수집과 metric을 완전히 분리 | 수집 결과는 사실이고 metric은 해석이라 바뀌는 시점이 다름. 시나리오를 고치지 않고 metric을 추가하거나 다시 계산할 수 있음 |
-| 실시간 처리를 ReactiveX가 아닌 제너레이터로 구성 | 구간 구분과 연결 규칙은 어차피 직접 작성해야 하고, 로그의 시각만 기준으로 삼아 저장된 로그와 같은 결과를 냄. 여러 기기의 로그를 합치거나 구독하는 화면이 여러 개가 되면 다시 검토 |
+| 실시간 처리를 ReactiveX가 아닌 제너레이터로 구성 | 구간 구분과 연결 규칙은 어차피 직접 작성해야 하고, 로그의 시각만 기준으로 삼아 저장된 로그도 같은 코드로 처리함. 여러 기기의 로그를 합치거나 구독하는 화면이 여러 개가 되면 다시 검토 |
 | 파이프라인을 `Stage` 같은 공통 클래스 없이 함수 호출로 연결 | 확장성은 단계 사이의 데이터 형식(`LogLine`, `CollectedScenario`, `CollectedFlow`)과 정의의 분리에서 나옴. 새 단계는 같은 형식을 주고받는 제너레이터로 끼워 넣을 수 있고, 단계마다 입출력 타입이 달라 공통 클래스로 감싸도 순서를 자유롭게 바꿀 수 없음. 단계 구성을 코드 수정 없이 바꿔야 하면 다시 검토 |
 | 실시간 로그를 받는 방식을 `file`, `queue`, `queue-file` 중에서 고르게 하고 기본은 `file` | 분석이 느려도 logcat이 막히지 않아야 함. `file`은 스레드 없이 원본을 남기고, 분석이 밀려도 메모리를 쓰지 않음 |
 | 구간의 상태와 로그를 받는 방식을 문자열이 아닌 `StrEnum`으로 선언 | 가능한 값이 한 곳에 모이고, 이름을 잘못 쓰면 바로 오류가 남. JSON과 설정 파일에서는 문자열 그대로 읽고 씀 |
-| 실시간 `Flow`는 `wait_seconds`까지 기다린 뒤 확정 | 단계가 몇 번 일어날지 모르므로, 빨리 확정하면 나머지를 놓쳐 틀린 값이 나옴 |
+| 저장된 로그와 실시간 로그를 `watch` 하나로 처리 | 저장된 로그에도 끝나지 않은 촬영이 있어 필요한 처리가 같음. 재분석 결과가 실시간 결과와 어긋나지 않음 |
+| `Flow`를 바로 확정하지 않고 `wait_seconds`나 종료 이벤트까지 기다림 | 단계가 몇 번 일어날지 모르므로, 빨리 확정하면 나머지를 놓쳐 틀린 값이 나옴 |
 | 기본 계산은 `CollectedScenario`에, metric 정의는 밖에 둠 | 자기 데이터만 쓰는 계산은 재사용하고, 특정 시나리오의 지식은 공통 클래스에 넣지 않음 |
 | 단계를 하나의 긴 구간이 아닌 `Flow`로 연결 | 비동기 단계는 서로 겹치고 ID도 달라질 수 있음 |
-| `Link`의 조건을 고정 필드가 아닌 함수로 받음 | ID 이름, ID 개수, 시간 등 연결 방식이 늘어도 모델과 `join`을 고치지 않음 |
+| `Link`의 조건을 고정 필드가 아닌 함수로 받음 | ID 이름, ID 개수, 시간 등 연결 방식이 늘어도 모델과 `connect_stages`를 고치지 않음 |
 | `logcat_tags`를 기록만 하고 매칭에는 쓰지 않음 | 태그가 다른 유사 로그를 놓치지 않기 위함. 실제 로그로 검증한 뒤 `match_tags`로 켬 |
 | 다른 단계의 데이터를 복사하지 않고 참조 | 원본이 하나라서 값이 어긋나지 않음 |
 
@@ -1476,7 +1517,8 @@ stateDiagram-v2
 - **이름 불일치:** metric 정의는 시나리오와 중간 event를 이름으로 참조합니다. 시나리오 이름이 틀리면 metric이 비고, 중간 event 이름이 틀리면 `None`이나 0이 되며 오류는 나지 않습니다 ([4.6](#metric이-사용하는-이름)). 시나리오마다 실제 로그 조각으로 결과를 확인하는 테스트가 필요합니다.
 - **예외:** metric 함수의 예외는 해당 metric에만 기록되지만, `when`, `match`, `EventGroup.build`에서 예외가 나면 전체 실행이 멈춥니다.
 - **실시간에서 로그가 멈춘 경우:** 시간은 로그가 들어올 때만 흐릅니다. 로그가 끊기면 `timeout`과 `CollectedFlow`가 나오지 않으므로, 필요하면 타이머에서 `tick`을 호출해야 합니다.
-- **실시간 연결의 범위:** `root`보다 먼저 시작한 단계는 확정 전에 버려집니다. 그런 단계가 있으면 저장된 로그를 `join`으로 처리합니다.
+- **`wait`의 연결 범위:** `root`보다 먼저 시작한 단계는 확정 전에 버려집니다. 그런 단계가 있으면 `flow_confirm = "event"`를 사용합니다.
+- **여러 카메라:** `closed_by`는 카메라를 구분하지 않습니다. 동시에 여러 카메라를 쓰면 하나만 닫혀도 모든 촬영이 확정됩니다.
 - **건너뛴 줄 수:** 실행이 끝날 때만 표시하므로, 실시간 처리 중에는 형식이 달라 결과가 비는 것을 바로 알 수 없습니다.
 - **실시간 강제 종료:** Ctrl+C 등으로 중단하면 진행 중이던 구간과 확정 전의 흐름은 출력되지 않습니다.
 - **원본 로그 파일:** `file`과 `queue-file`의 원본은 자동으로 지우거나 나누지 않습니다. 디스크가 가득 차면 수집이 중단되고, 로그에 개인정보가 있으면 파일에도 남습니다.
@@ -1497,6 +1539,7 @@ stateDiagram-v2
 5. **start의 고유성:** start로 쓸 로그가 촬영마다 정확히 한 번 찍히는가?
 6. **logcat 태그:** 같은 문구가 어떤 태그들로 찍히는가? `match_tags`를 켜도 결과가 같은가?
 7. **전체 소요 시간:** 첫 단계의 시작부터 마지막 단계의 끝까지 최대 얼마나 걸리는가? 한 단계가 여러 번 일어나는가? `wait_seconds`를 정하는 기준입니다.
-8. **처리 속도:** 실제 기기의 로그가 들어오는 속도를 따라가는가?
+8. **종료 로그:** 카메라가 닫힐 때 찍히는 로그는 무엇인가? 후처리와 저장이 모두 끝난 뒤에 찍히는가? `closed_by`를 정하는 기준입니다.
+9. **처리 속도:** 실제 기기의 로그가 들어오는 속도를 따라가는가?
 
 확인 방법: 촬영 1회의 로그에서 start에 찍힌 ID 값을 검색하고, 같은 줄에 나온 다른 ID로 다시 검색하는 과정을 파일 저장 로그까지 반복합니다. 끊기는 지점이 추정 로직이나 로그 추가가 필요한 곳입니다.
