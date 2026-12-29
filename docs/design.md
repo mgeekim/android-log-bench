@@ -8,16 +8,16 @@ logcat 로그에서 시나리오별 성능과 이벤트 정보를 추출해 JSON
 
 | # | 요구사항 | 표현 방법 |
 |---|---|---|
-| R1 | 시작과 끝 로그 사이의 구간을 하나의 시나리오로 수집한다 | `Scenario(start, end)` |
-| R2 | 구간 없이 로그 한 줄만으로도 하나의 정보가 된다 | `end=None`인 `Scenario` |
+| R1 | 시작과 끝 로그 사이의 구간을 하나의 시나리오로 수집한다 | 시나리오 클래스의 `start_pattern`, `end_pattern` |
+| R2 | 구간 없이 로그 한 줄만으로도 하나의 정보가 된다 | `end_pattern`이 없는 시나리오 클래스 |
 | R3 | 로그 간 시간 차이나 로그 안의 값으로 성능과 부가정보를 구한다 | `CollectedScenario`의 계산 메서드, `Pattern`의 named group |
-| R4 | start/end가 같아도 중간 로그에 따라 다른 시나리오가 된다 | `Scenario.mid_events` + `Scenario.when` |
+| R4 | start/end가 같아도 중간 로그에 따라 다른 시나리오가 된다 | `MidEvent` 필드 + `when` |
 | R5 | 무관한 로그가 섞여 들어와도 해당 시나리오의 로그만 골라낸다 | 정규식 → `key` (logcat 태그는 선택, 기본은 사용 안 함) |
-| R6 | 진행 중에 start가 다시 들어와도 틀린 값을 내지 않는다 | `key`로 분리. 불가능하면 `Scenario.ends_in_order`에 따라 `ambiguous`로 처리하거나 순서대로 짝지음 |
+| R6 | 진행 중에 start가 다시 들어와도 틀린 값을 내지 않는다 | `key`로 분리. 불가능하면 `ends_in_order`에 따라 `ambiguous`로 처리하거나 순서대로 짝지음 |
 | R7 | start가 같은 시나리오들이 각자 수집하고 별도의 결과를 낸다 | 시나리오별로 독립된 구간 |
 | R8 | 시나리오와 metric을 분리한다 | 수집 정의와 별도인 metric 정의 + `measure(metric 정의)` |
 | R9 | 촬영 → 후처리 → 저장처럼 비동기로 이어지는 단계를 연결한다. ID가 다르거나 없는 경우도 표현할 수 있다 | `ScenarioLink` + `LinkRule(match=조건 함수들)` |
-| R10 | 중간 로그들을 하나의 데이터로 묶고 다른 곳에서 재사용한다 | `EventGroup` |
+| R10 | 중간 로그들을 하나의 데이터로 묶고 다른 곳에서 재사용한다 | 로그 묶음 클래스 + `MidGroup` 필드 |
 | R11 | 출력 형태가 여러 가지일 수 있다 | 수집 결과와 metric 값만 입력받는 출력 함수 |
 | R12 | 시나리오 확장과 유지보수가 쉬워야 한다 | 정의와 엔진 분리, 새 시나리오는 정의만 추가 |
 | R13 | 로그가 들어오는 동안 수집과 metric 계산을 함께 한다 | `watch` ([4.8](#48-실시간-처리)) |
@@ -30,7 +30,7 @@ flowchart LR
     device[기기의 logcat] --> adb["adb.py<br/>open_logcat"] --> parse
     parse --> watch["live.py<br/>watch"]
     watch -->|CollectedScenario, CollectedScenarioLink| measure
-    collection["scenarios/*.py<br/>Scenario, EventGroup, ScenarioLink 정의"] -.-> watch
+    collection["scenarios/*.py<br/>시나리오 클래스, 로그 묶음 클래스, ScenarioLink 정의"] -.-> watch
     metrics["metrics/*.py<br/>metric 정의"] -.-> measure
     measure -->|수집 결과 + metric 값| outputs["outputs.py"]
     outputs --> result[JSONL / 엑셀 / 대시보드]
@@ -42,11 +42,12 @@ flowchart LR
 |---|---|
 | `Pattern` | 로그 한 줄에서 값 추출 |
 | `Event` | `Pattern`에 일치한 로그 한 줄의 시각과 추출한 값 |
-| `EventGroup` | 여러 줄을 의미 있는 데이터 하나로 조립 |
-| `CollectedEventGroup` | `EventGroup`대로 묶인 event들과 그것으로 조립한 데이터 |
-| `Scenario` | 한 단계의 시작부터 끝까지 수집 |
+| 로그 묶음 클래스 | `CollectedEventGroup`을 상속해 여러 줄을 의미 있는 데이터 하나로 조립하는 방법을 정의 |
+| `CollectedEventGroup` | 모든 로그 묶음 클래스의 부모. 객체는 묶인 event들과 그것으로 조립한 데이터를 담음 |
+| 시나리오 클래스 | `CollectedScenario`를 상속해 한 단계에서 무엇을 수집할지 정의 |
+| `MidEvent`, `MidGroup` | 클래스의 필드. 중간 로그나 로그 묶음 클래스에 이름을 붙임 |
 | `ScenarioLink` | 비동기로 동작하는 여러 시나리오를 `LinkRule` 조건으로 연결 |
-| `CollectedScenario` | 시나리오가 한 번 실행되어 실제로 수집된 결과. 자기 데이터로 계산하는 메서드를 가짐 |
+| `CollectedScenario` | 모든 시나리오 클래스의 부모. 시나리오가 한 번 실행될 때마다 객체가 하나 만들어져 수집된 결과를 담음 |
 | `CollectedScenarioLink` | 연결된 `CollectedScenario`들을 묶은 결과 |
 | metric 정의 | 어떤 metric을 어떤 값으로 계산할지 지정 |
 
@@ -56,8 +57,8 @@ android_log_bench/
   config.py            # 설정 파일 읽기와 검사
   adb.py               # adb logcat 실행, 실시간 로그 줄 공급
   logcat.py            # 텍스트 → LogLine
-  model.py             # Pattern, EventGroup, Scenario, ScenarioLink, CollectedEventGroup, CollectedScenario, CollectedScenarioLink 등
-  engine.py            # LogLine + Scenario → CollectedScenario
+  model.py             # Pattern, MidEvent, CollectedEventGroup, CollectedScenario, ScenarioLink 등
+  engine.py            # LogLine + 시나리오 클래스 → CollectedScenario
   link.py              # CollectedScenario + ScenarioLink → CollectedScenarioLink
   live.py              # 로그를 읽으며 수집과 연결을 실행
   outputs.py           # 결과 → JSONL 등
@@ -77,7 +78,7 @@ for collected in watch(parse(raw_lines), SCENARIOS, SCENARIO_LINKS):
 
 `yield`는 값 하나를 넘기고 그 자리에서 멈췄다가, 다음 요청이 오면 이어서 실행합니다. 그래서 `parse`가 모두 끝난 뒤 `watch`가 시작되는 것이 아니라 한 줄씩 번갈아 진행됩니다. 맨 바깥 반복문이 결과를 요청하면 `watch`가 `parse`에 로그를 요청하고, 결과가 하나 완성될 때까지 이를 반복합니다.
 
-`Engine`은 아직 끝나지 않은 구간을 `open_intervals`에 두었다가 end가 들어오면 내보냅니다. 5장의 예시 로그에서 `capture`만 따라가면 다음과 같습니다.
+`Engine`은 아직 끝나지 않은 구간을 `open_intervals`에 두었다가 end가 들어오면 내보냅니다. 5장의 예시 로그에서 `Capture`만 따라가면 다음과 같습니다.
 
 | 들어온 로그 | `Engine`이 하는 일 | 끝나지 않은 구간 | 나가는 결과 |
 |---|---|---|---|
@@ -122,17 +123,26 @@ for collected in watch(parse(raw_lines), SCENARIOS, SCENARIO_LINKS):
 
 ## 3. 클래스 다이어그램
 
-위쪽은 사람이 작성하는 **정의**이고, `Collected`가 붙은 클래스와 `Event`는 실행할 때 만들어지는 **결과**입니다. 정의마다 대응하는 결과가 있습니다. `CollectedX`는 정의 `X`대로 모은 결과이고, `Event`는 그 결과를 이루는 로그 한 줄이라 `Collected`를 붙이지 않습니다.
+사람이 작성하는 **정의**마다, 실행할 때 만들어지는 **결과**가 있습니다.
 
 | 정의 | 결과 | 결과가 생기는 단위 |
 |---|---|---|
 | `Pattern` | `Event` | 일치한 로그 한 줄 |
-| `EventGroup` | `CollectedEventGroup` | `split_by` 값마다 (예: 프레임) |
-| `Scenario` | `CollectedScenario` | 구간마다 |
+| `ImageMetadataGroup` 같은 로그 묶음 클래스 | 그 클래스의 객체 | `split_by` 값마다 (예: 프레임) |
+| `Capture` 같은 시나리오 클래스 | 그 클래스의 객체 | 구간마다 |
 | `ScenarioLink` | `CollectedScenarioLink` | `root`마다 |
 
+시나리오와 로그 묶음은 **클래스가 설계도이고 객체가 수집 결과**입니다. 같은 필드도 클래스에서는 무엇을 찾을지를, 객체에서는 실제로 수집된 값을 나타냅니다.
+
+| 표현 | 값 |
+|---|---|
+| `CaptureHdr.hdr_merge` | 찾을 `Pattern`을 가진 `MidEvent` |
+| `collected.hdr_merge` | 수집된 `Event` 목록. 로그가 없었으면 빈 목록 |
+
+`Event`는 결과를 이루는 로그 한 줄이라 `Collected`를 붙이지 않습니다.
+
 ```text
-정의:  ScenarioLink ┄(이름)┄> Scenario ⊃ EventGroup ⊃ Pattern
+정의:  ScenarioLink ┄(클래스 참조)┄> 시나리오 클래스 ⊃ 로그 묶음 클래스 ⊃ Pattern
 결과:  CollectedScenarioLink ⊃ CollectedScenario ⊃ CollectedEventGroup ⊃ Event
 ```
 
@@ -143,37 +153,27 @@ classDiagram
         +str regex
         +search(message) dict
     }
-    class EventGroup {
+    class MidEvent {
+        +Pattern pattern
         +str name
-        +dict mid_events
-        +Callable build
-        +str split_by
     }
-    class Scenario {
+    class MidGroup {
+        +type group
         +str name
-        +Pattern start
-        +Pattern end
-        +str key
-        +dict mid_events
-        +tuple groups
-        +Callable when
-        +float timeout_seconds
-        +bool ends_in_order
-        +all_mid_events() dict
     }
     class LinkRule {
-        +str source
-        +str destination
+        +type source
+        +type destination
         +tuple match
     }
     class ScenarioLink {
         +str name
-        +str root
+        +type root
         +tuple rules
         +Callable when
         +float wait_seconds
         +Pattern closed_by
-        +scenario_names() set
+        +scenarios() set
     }
     class LogLine {
         +float timestamp
@@ -188,11 +188,24 @@ classDiagram
         +dict fields
     }
     class CollectedEventGroup {
+        +str split_by$
+        +build(fields)$ object
         +str group
-        +dict events
+        +dict mid_events
         +object data
     }
+    class ImageMetadataGroup {
+        +MidEvent sensor
+        +MidEvent size
+        +build(fields)$ object
+    }
     class CollectedScenario {
+        +Pattern start_pattern$
+        +Pattern end_pattern$
+        +str key$
+        +float timeout_seconds$
+        +bool ends_in_order$
+        +when() bool
         +str scenario
         +IntervalStatus status
         +Event start
@@ -202,9 +215,15 @@ classDiagram
         +dict mid_events
         +dict groups
         +elapsed_ms(from_event, to_event) float
-        +value(event_name, field_name) object
-        +count(event_name) int
+        +value(events, field_name) object
         +measure(metrics) dict
+    }
+    class Capture {
+        +MidGroup image_metadata
+    }
+    class CaptureHdr {
+        +MidEvent hdr_merge
+        +when() bool
     }
     class IntervalStatus {
         <<enumeration>>
@@ -218,25 +237,32 @@ classDiagram
         +str scenario_link
         +dict stages
         +list missing
+        +stage(scenario) list
         +unfinished_stages() dict
         +measure(metrics) dict
     }
 
-    Scenario *-- "1..*" Pattern : start, end, mid_events
-    Scenario o-- "0..*" EventGroup : 재사용
-    EventGroup *-- "1..*" Pattern : mid_events
+    CollectedScenario <|-- Capture
+    Capture <|-- CaptureHdr
+    CollectedScenario --> "1..2" Pattern : start_pattern, end_pattern
+    Capture *-- MidGroup
+    CaptureHdr *-- MidEvent
+    MidEvent --> Pattern
+    MidGroup --> CollectedEventGroup : 클래스로 참조, 재사용
+    CollectedEventGroup <|-- ImageMetadataGroup
+    ImageMetadataGroup *-- MidEvent
     ScenarioLink *-- "1..*" LinkRule
-    LinkRule ..> Scenario : 이름으로 참조
+    LinkRule ..> CollectedScenario : 클래스로 참조
     CollectedScenario --> IntervalStatus : status
     CollectedScenario *-- "1..*" Event
     CollectedScenario *-- "0..*" CollectedEventGroup : groups
     CollectedEventGroup o-- "1..*" Event : 같은 객체를 참조
     CollectedScenarioLink o-- "1..*" CollectedScenario : 단계별 참조
-    EventGroup ..> CollectedEventGroup : Engine
-    Scenario ..> CollectedScenario : Engine
     ScenarioLink ..> CollectedScenarioLink : LiveLinker
     LogLine ..> Event : Pattern 일치 시
 ```
+
+`$`는 객체마다 다르지 않고 클래스에 정하는 설정입니다. `Capture`, `CaptureHdr`, `ImageMetadataGroup`은 [4.6](#46-카메라-정의-예시)의 예시입니다.
 
 ## 4. 코드 표현
 
@@ -248,6 +274,7 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
+from typing import ClassVar
 
 
 @dataclass(frozen=True)
@@ -259,60 +286,8 @@ class Pattern:
         found = re.search(self.regex, message)
         return found.groupdict() if found else None
 
-
-@dataclass(frozen=True)
-class EventGroup:
-    name: str
-    mid_events: dict[str, Pattern]
-    build: Callable[[dict[str, str]], object]
-    split_by: str | None = None  # 구간 안에서 여러 개로 나눌 필드 (예: frame)
-
-
-@dataclass(frozen=True)
-class Scenario:
-    name: str
-    start: Pattern
-    end: Pattern | None = None  # None이면 단일 로그 이벤트
-    key: str | None = None  # 겹치는 구간을 구분할 필드
-    mid_events: dict[str, Pattern] = field(default_factory=dict)  # 수집할 중간 로그
-    groups: tuple[EventGroup, ...] = ()
-    when: Callable[["CollectedScenario"], bool] | None = None
-    timeout_seconds: float = 10.0
-    ends_in_order: bool = False  # 같은 key가 겹칠 때 True면 시작한 순서대로 끝난다고 가정, False면 실패 처리
-
-    def all_mid_events(self) -> dict[str, Pattern]:
-        grouped_events = {
-            f"{group.name}.{event_name}": pattern
-            for group in self.groups
-            for event_name, pattern in group.mid_events.items()
-        }
-        return self.mid_events | grouped_events
-
-
-@dataclass(frozen=True)
-class LinkRule:
-    source: str
-    destination: str
-    # (source, destination)을 받는 조건, 모두 참이면 연결
-    match: tuple[Callable[["CollectedScenario", "CollectedScenario"], bool], ...]
-
-
-@dataclass(frozen=True)
-class ScenarioLink:
-    name: str
-    root: str
-    rules: tuple[LinkRule, ...]  # 앞 단계부터 순서대로 선언
-    when: Callable[["CollectedScenarioLink"], bool] | None = None
-    wait_seconds: float = 60.0  # LinkConfirm.WAIT: root의 start부터 이 시간이 지나면 확정
-    closed_by: Pattern | None = None  # LinkConfirm.EVENT: 이 로그가 찍히면 모두 확정. 없으면 로그가 끝날 때
-
-    def scenario_names(self):
-        return {self.root, *(rule.destination for rule in self.rules)}
-
-
-class LinkConfirm(StrEnum):
-    WAIT = "wait"
-    EVENT = "event"
+    def field_names(self):
+        return re.compile(self.regex).groupindex.keys()
 
 
 @dataclass(frozen=True)
@@ -331,11 +306,69 @@ def calculate(metrics, collected):
     return values
 
 
+class MidEvent:  # 클래스의 필드. 클래스에서는 자기 자신, 객체에서는 수집된 Event 목록
+    def __init__(self, pattern: Pattern):
+        self.pattern = pattern
+
+    def __set_name__(self, owner, name):  # 클래스에 적은 필드 이름을 받음
+        self.name = name
+
+    def __get__(self, collected, owner):
+        return self if collected is None else collected.mid_events.get(self.name, [])
+
+
+class MidGroup:  # MidEvent와 같으나 객체에서는 로그 묶음 객체의 목록
+    def __init__(self, group: type["CollectedEventGroup"]):
+        self.group = group
+
+    def __set_name__(self, owner, name):
+        self.name = name
+
+    def __get__(self, collected, owner):
+        return self if collected is None else collected.groups.get(self.name, [])
+
+
+def fields_of(cls, field_type):  # 상속받은 것까지 선언한 순서대로
+    names = dict.fromkeys(name for base in reversed(cls.__mro__) for name in vars(base))
+    return [value for name in names if isinstance(value := getattr(cls, name), field_type)]
+
+
+# 아래 두 검사는 클래스를 만들 때 실행됨: 잘못된 정의가 조용히 무시되지 않게 함
+def check_names(cls, base, field_types):
+    for name, value in vars(cls).items():
+        if name.startswith("_") or callable(value) or isinstance(value, property):
+            continue
+        is_reserved = name in base.__dataclass_fields__ or hasattr(base, name)
+        if isinstance(value, field_types) == is_reserved:
+            raise TypeError(f"{cls.__name__}.{name}: 이미 쓰는 이름이거나 알 수 없는 설정")
+
+
+def check_extracted(cls, field_name, patterns):
+    for pattern in patterns:
+        if field_name and field_name not in pattern.field_names():
+            raise TypeError(f"{cls.__name__}: 정규식에 {field_name}이(가) 없음: {pattern.regex}")
+
+
 @dataclass(frozen=True)
-class CollectedEventGroup:
-    group: str
-    events: dict[str, list[Event]]  # 조립에 쓴 로그
-    data: object  # EventGroup.build의 결과
+class CollectedEventGroup:  # 상속한 클래스가 로그 묶음의 정의, 그 객체가 묶인 결과
+    split_by: ClassVar[str | None] = None  # 구간 안에서 여러 개로 나눌 필드 (예: frame)
+
+    group: str  # MidGroup 필드 이름
+    mid_events: dict[str, list[Event]]  # 조립에 쓴 로그
+    data: object  # build의 결과
+
+    def __init_subclass__(cls):
+        check_names(cls, CollectedEventGroup, MidEvent)
+        check_extracted(cls, cls.split_by, [mid_event.pattern for mid_event in fields_of(cls, MidEvent)])
+
+    @staticmethod
+    def build(fields: dict[str, str]):  # 묶인 로그에서 추출한 값을 데이터 하나로 조립
+        return fields
+
+
+class Boundary(StrEnum):
+    START = "start"
+    END = "end"
 
 
 class IntervalStatus(StrEnum):  # 의미는 5.3 참고. JSON에는 값이 그대로 문자열로 출력됨
@@ -347,8 +380,17 @@ class IntervalStatus(StrEnum):  # 의미는 5.3 참고. JSON에는 값이 그대
 
 
 @dataclass
-class CollectedScenario:
-    scenario: str
+class CollectedScenario:  # 상속한 클래스가 시나리오 정의, 그 객체가 수집 결과
+    # 클래스에 정하는 설정
+    start_pattern: ClassVar[Pattern | None] = None  # 필수
+    end_pattern: ClassVar[Pattern | None] = None  # None이면 단일 로그 이벤트
+    key: ClassVar[str | None] = None  # 겹치는 구간을 구분할 필드
+    timeout_seconds: ClassVar[float] = 10.0
+    ends_in_order: ClassVar[bool] = False  # 같은 key가 겹칠 때 True면 시작한 순서대로 끝난다고 가정, False면 실패 처리
+    when: ClassVar[Callable[["CollectedScenario"], bool] | None] = None  # 메서드로 정의하면 참일 때만 결과를 냄
+
+    # 구간마다 수집되는 값
+    scenario: str = field(init=False)  # 클래스 이름
     start: Event
     end: Event | None = None
     status: IntervalStatus = IntervalStatus.OPEN
@@ -357,26 +399,35 @@ class CollectedScenario:
     mid_events: dict[str, list[Event]] = field(default_factory=dict)  # 수집된 중간 로그
     groups: dict[str, list[CollectedEventGroup]] = field(default_factory=dict)
 
-    def timestamp_of(self, event_name):
-        if event_name in ("start", "end"):
-            event = getattr(self, event_name)
-            return event.timestamp if event else None
-        return self.mid_events[event_name][0].timestamp if event_name in self.mid_events else None
+    def __init_subclass__(cls):
+        check_names(cls, CollectedScenario, (MidEvent, MidGroup))
+        if cls.start_pattern is None:
+            raise TypeError(f"{cls.__name__}: start_pattern이 없음")
+        # key가 없는 줄은 어느 구간의 것인지 알 수 없어 버려지므로 모든 정규식에 있어야 함
+        patterns = [cls.start_pattern, *cls.mid_patterns().values(), cls.end_pattern]
+        check_extracted(cls, cls.key, filter(None, patterns))
 
-    def elapsed_ms(self, from_event, to_event):
-        from_timestamp = self.timestamp_of(from_event)
-        to_timestamp = self.timestamp_of(to_event)
-        if from_timestamp is None or to_timestamp is None:
+    def __post_init__(self):
+        self.scenario = type(self).__name__
+
+    @classmethod
+    def mid_patterns(cls):  # mid_events의 키 -> Pattern
+        patterns = {mid_event.name: mid_event.pattern for mid_event in fields_of(cls, MidEvent)}
+        for mid_group in fields_of(cls, MidGroup):
+            for mid_event in fields_of(mid_group.group, MidEvent):
+                patterns[f"{mid_group.name}.{mid_event.name}"] = mid_event.pattern
+        return patterns
+
+    @staticmethod
+    def elapsed_ms(from_event, to_event):  # Event나 Event 목록을 받음. 목록이면 첫 번째 것을 사용
+        first_events = [event[0] if isinstance(event, list) and event else event for event in (from_event, to_event)]
+        if not all(first_events):
             return None
-        return round((to_timestamp - from_timestamp) * 1000, 3)
+        return round((first_events[1].timestamp - first_events[0].timestamp) * 1000, 3)
 
-    def value(self, event_name, field_name, convert=float):
-        if event_name not in self.mid_events:
-            return None
-        return convert(self.mid_events[event_name][0].fields[field_name])
-
-    def count(self, event_name):
-        return len(self.mid_events.get(event_name, []))
+    @staticmethod
+    def value(events, field_name, convert=float):
+        return convert(events[0].fields[field_name]) if events else None
 
     def measure(self, metrics):
         if self.status is not IntervalStatus.OK:
@@ -384,18 +435,53 @@ class CollectedScenario:
         return calculate(metrics, self)
 
 
+@dataclass(frozen=True)
+class LinkRule:
+    source: type[CollectedScenario]
+    destination: type[CollectedScenario]
+    # (source, destination)을 받는 조건, 모두 참이면 연결
+    match: tuple[Callable[[CollectedScenario, CollectedScenario], bool], ...]
+
+
+@dataclass(frozen=True)
+class ScenarioLink:
+    name: str
+    root: type[CollectedScenario]
+    rules: tuple[LinkRule, ...]  # 앞 단계부터 순서대로 선언
+    when: Callable[["CollectedScenarioLink"], bool] | None = None
+    wait_seconds: float = 60.0  # LinkConfirm.WAIT: root의 start부터 이 시간이 지나면 확정
+    closed_by: Pattern | None = None  # LinkConfirm.EVENT: 이 로그가 찍히면 모두 확정. 없으면 로그가 끝날 때
+
+    def scenarios(self):
+        return {self.root, *(rule.destination for rule in self.rules)}
+
+
+class LinkConfirm(StrEnum):
+    WAIT = "wait"
+    EVENT = "event"
+
+
+class UnfinishedReason(StrEnum):
+    MISSING = "missing"  # 연결된 결과가 없음
+    TIMEOUT = IntervalStatus.TIMEOUT.value
+    INCOMPLETE = IntervalStatus.INCOMPLETE.value
+
+
 @dataclass
 class CollectedScenarioLink:
     scenario_link: str
-    stages: dict[str, list[CollectedScenario]]
+    stages: dict[str, list[CollectedScenario]]  # 시나리오 클래스 이름 -> 연결된 결과
     missing: list[str]
 
+    def stage(self, scenario):  # 연결에 없는 시나리오면 KeyError
+        return self.stages[scenario.__name__]
+
     def unfinished_stages(self):  # 단계 이름 -> 끝나지 않은 이유
-        unfinished = {stage_name: "missing" for stage_name in self.missing}
+        unfinished = {stage_name: UnfinishedReason.MISSING for stage_name in self.missing}
         for stage_name, stage in self.stages.items():
             for collected in stage:
                 if collected.status in (IntervalStatus.TIMEOUT, IntervalStatus.INCOMPLETE):
-                    unfinished[stage_name] = collected.status.value
+                    unfinished[stage_name] = UnfinishedReason(collected.status)
         return unfinished
 
     def measure(self, metrics):
@@ -447,7 +533,7 @@ def parse(raw_lines, line_counts=None):
 
 ### 4.3 엔진
 
-로그를 한 줄씩 받아 한 번만 읽으며 `(시나리오 이름, key 값)`마다 열린 구간을 따로 관리합니다. "병렬 수집"은 논리적인 의미이며 스레드를 쓰지 않습니다.
+로그를 한 줄씩 받아 한 번만 읽으며 `(시나리오 클래스, key 값)`마다 열린 구간을 따로 관리합니다. "병렬 수집"은 논리적인 의미이며 스레드를 쓰지 않습니다.
 
 `Pattern.logcat_tags`는 기본적으로 매칭에 쓰지 않습니다. 같은 로그로 `match_tags`를 끄고 켠 결과를 비교해, 켜도 빠지는 로그가 없는지 확인한 뒤 사용 여부를 정합니다.
 
@@ -455,20 +541,22 @@ def parse(raw_lines, line_counts=None):
 # engine.py
 from collections import defaultdict
 
-from .model import CollectedEventGroup, CollectedScenario, Event, IntervalStatus
+from .model import Boundary, Event, IntervalStatus, MidEvent, MidGroup, fields_of
 
 
 class Engine:
     def __init__(self, scenarios, match_tags=False):
         self.match_tags = match_tags
-        self.open_intervals = {}  # (시나리오 이름, key 값) -> (Scenario, 시작한 순서의 CollectedScenario 목록)
+        self.open_intervals = {}  # (시나리오 클래스, key 값) -> 시작한 순서의 수집 결과 목록
         # end가 마지막: 한 줄이 중간 event이면서 end여도 중간 event가 먼저 기록됨
         # shortcut: 모든 줄에 모든 정규식을 검사함, 느리면 match_tags를 켜고 태그별 인덱스로 교체
         self.scenario_patterns = [
             (scenario, event_name, pattern)
             for scenario in scenarios
             for event_name, pattern in [
-                ("start", scenario.start), *scenario.all_mid_events().items(), ("end", scenario.end),
+                (Boundary.START, scenario.start_pattern),
+                *scenario.mid_patterns().items(),
+                (Boundary.END, scenario.end_pattern),
             ]
             if pattern
         ]
@@ -479,9 +567,9 @@ class Engine:
         return pattern.search(log_line.message)
 
     def tick(self, current_timestamp):
-        for interval_id, (scenario, unfinished) in list(self.open_intervals.items()):
-            while unfinished and current_timestamp - unfinished[0].start.timestamp > scenario.timeout_seconds:
-                yield from finish(scenario, unfinished.pop(0), IntervalStatus.TIMEOUT)
+        for interval_id, unfinished in list(self.open_intervals.items()):
+            while unfinished and current_timestamp - unfinished[0].start.timestamp > unfinished[0].timeout_seconds:
+                yield from finish(unfinished.pop(0), IntervalStatus.TIMEOUT)
             if not unfinished:
                 del self.open_intervals[interval_id]
 
@@ -492,22 +580,22 @@ class Engine:
             if fields is None:
                 continue
             event = Event(log_line.timestamp, fields)
-            interval_id = (scenario.name, fields.get(scenario.key))
+            interval_id = (scenario, fields.get(scenario.key))
 
-            if event_name == "start":
-                if scenario.end is None:
-                    yield from finish(scenario, CollectedScenario(scenario.name, event), IntervalStatus.OK)
+            if event_name is Boundary.START:
+                if scenario.end_pattern is None:
+                    yield from finish(scenario(event), IntervalStatus.OK)
                     continue
-                _, unfinished = self.open_intervals.setdefault(interval_id, (scenario, []))
+                unfinished = self.open_intervals.setdefault(interval_id, [])
                 for collected in unfinished:
                     collected.start_count += 1  # 닫지 않고 겹침만 기록
                 if scenario.ends_in_order or not unfinished:
                     start_count = len(unfinished) + 1
-                    unfinished.append(CollectedScenario(scenario.name, event, start_count=start_count))
+                    unfinished.append(scenario(event, start_count=start_count))
             elif interval_id in self.open_intervals:
-                _, unfinished = self.open_intervals[interval_id]
+                unfinished = self.open_intervals[interval_id]
                 collected = unfinished[0]
-                if event_name != "end":
+                if event_name is not Boundary.END:
                     collected.mid_events.setdefault(event_name, []).append(event)
                     continue
                 collected.end_count += 1
@@ -518,46 +606,47 @@ class Engine:
                     collected.end = event
                     is_certain = scenario.ends_in_order or collected.start_count == 1
                     status = IntervalStatus.OK if is_certain else IntervalStatus.AMBIGUOUS
-                    yield from finish(scenario, collected, status)
+                    yield from finish(collected, status)
 
-    def close(self, scenario_names=None):  # 이름을 주면 그 시나리오만 닫음
-        for interval_id, (scenario, unfinished) in list(self.open_intervals.items()):
-            if scenario_names is None or scenario.name in scenario_names:
+    def close(self, scenarios=None):  # 시나리오 클래스들을 주면 그 구간만 닫음
+        for interval_id, unfinished in list(self.open_intervals.items()):
+            if scenarios is None or interval_id[0] in scenarios:
                 del self.open_intervals[interval_id]
                 for collected in unfinished:
-                    yield from finish(scenario, collected, IntervalStatus.INCOMPLETE)
+                    yield from finish(collected, IntervalStatus.INCOMPLETE)
 
 
-def finish(scenario, collected, status):
+def finish(collected, status):
     collected.status = status
     if status is not IntervalStatus.AMBIGUOUS:  # 여러 구간의 로그가 섞였으므로 조립하지 않음
-        build_groups(scenario, collected)
-    if scenario.when and (status is IntervalStatus.AMBIGUOUS or not scenario.when(collected)):
+        build_groups(collected)
+    if collected.when and (status is IntervalStatus.AMBIGUOUS or not collected.when()):
         return
     yield collected
 
 
-def build_groups(scenario, collected):
-    for group in scenario.groups:
+def build_groups(collected):
+    for mid_group in fields_of(type(collected), MidGroup):
+        group = mid_group.group
         events_by_split_value = defaultdict(lambda: defaultdict(list))
-        for event_name in group.mid_events:
-            for event in collected.mid_events.get(f"{group.name}.{event_name}", []):
+        for mid_event in fields_of(group, MidEvent):
+            for event in collected.mid_events.get(f"{mid_group.name}.{mid_event.name}", []):
                 split_value = event.fields.get(group.split_by)
-                events_by_split_value[split_value][event_name].append(event)
-        collected.groups[group.name] = [
-            collect_group(group, dict(events)) for events in events_by_split_value.values()
+                events_by_split_value[split_value][mid_event.name].append(event)
+        collected.groups[mid_group.name] = [
+            group(mid_group.name, dict(events), group.build(merge_fields(events)))
+            for events in events_by_split_value.values()
         ]
 
 
-def collect_group(group, events):
-    fields = {
+def merge_fields(events_by_name):
+    return {
         field_name: value
-        for same_name_events in events.values()
+        for same_name_events in events_by_name.values()
         for event in same_name_events
         for field_name, value in event.fields.items()
         if value is not None
     }
-    return CollectedEventGroup(group.name, events, group.build(fields))
 ```
 
 #### 같은 구간이 겹칠 때
@@ -579,17 +668,17 @@ def collect_group(group, events):
 
 ### 4.4 수집과 metric의 분리
 
-수집 정의와 수집 결과는 어떤 metric이 있는지 알지 못합니다. metric 정의가 시나리오를 이름으로 참조하고, 실행 코드가 둘을 `measure`로 연결합니다.
+시나리오 클래스는 어떤 metric이 있는지 알지 못합니다. metric 정의가 시나리오 클래스를 참조하고, 실행 코드가 둘을 `measure`로 연결합니다.
 
 | 질문 | 담당 |
 |---|---|
-| 무엇을 수집할까 | `Scenario` |
-| 어떤 값이 수집됐나 | `CollectedScenario` |
+| 무엇을 수집할까 | 시나리오 클래스 |
+| 어떤 값이 수집됐나 | 시나리오 클래스의 객체 |
 | 어떤 metric을 어떤 값으로 계산할까 | metric 정의 (`metrics/*.py`) |
 | 실제 계산 | `CollectedScenario`와 `CollectedScenarioLink`의 메서드 |
 
-- **기본 계산(`elapsed_ms`, `value`, `count`):** 어느 시나리오에나 쓸 수 있으므로 `CollectedScenario`의 메서드로 둡니다. 필요한 로그가 없으면 `elapsed_ms`와 `value`는 `None`, `count`는 0을 반환합니다.
-- **특정 시나리오의 metric(`hdr_merge_to_end_ms` 등):** metric 정의에 둡니다. 공통 클래스에 넣으면 무관한 시나리오에도 생기고, metric을 추가할 때마다 공통 클래스를 고쳐야 합니다.
+- **기본 계산(`elapsed_ms`, `value`):** 어느 시나리오에나 쓸 수 있으므로 `CollectedScenario`의 메서드로 둡니다. 필요한 로그가 없으면 `None`을 반환합니다. 로그 수는 `len(collected.필드)`로 셉니다.
+- **특정 시나리오의 metric(`hdr_merge_to_end_ms` 등):** metric 정의에 둡니다. 시나리오 클래스에도 메서드로 넣지 않습니다. 수집할 로그가 바뀔 때와 보고 싶은 값이 바뀔 때 고치는 곳이 달라야 하기 때문입니다.
 - **`measure`:** 결과를 반환만 하고 객체에 저장하지 않습니다. 그래서 같은 수집 결과에 다른 metric 정의를 적용할 수 있습니다. 수집에 실패한 구간이면 빈 dict를 반환합니다. metric 함수에서 예외가 나면 그 metric만 `{"error": ...}`로 기록하고 나머지는 계속 계산합니다.
 
 ### 4.5 단계 연결
@@ -647,15 +736,15 @@ def connect_stages(scenario_link, root, collected_by_scenario):
             if candidate not in linked
             and any(is_linked(rule, source, candidate) for source in stages[rule.source])
         ]
-    missing = [stage_name for stage_name, stage in stages.items() if not stage]
-    collected_link = CollectedScenarioLink(scenario_link.name, stages, missing)
+    stages_by_name = {scenario.__name__: stage for scenario, stage in stages.items()}
+    missing = [stage_name for stage_name, stage in stages_by_name.items() if not stage]
+    collected_link = CollectedScenarioLink(scenario_link.name, stages_by_name, missing)
     return None if scenario_link.when and not scenario_link.when(collected_link) else collected_link
-
 ```
 
 #### 연결 과정
 
-뒤 단계의 결과가 아직 나오지 않았을 수 있으므로, `LiveLinker`는 `CollectedScenario`를 모아 두었다가 [확정 기준](#scenariolink를-확정하는-기준)에 이르면 `connect_stages`로 연결합니다. 다음 가상 로그로 과정을 따라가 봅니다. 시나리오 `upload`, `file_to_job`, `convert`는 아래 [연결 단서의 위치](#연결-단서의-위치)의 예시와 같습니다.
+뒤 단계의 결과가 아직 나오지 않았을 수 있으므로, `LiveLinker`는 `CollectedScenario`를 모아 두었다가 [확정 기준](#scenariolink를-확정하는-기준)에 이르면 `connect_stages`로 연결합니다. 다음 가상 로그로 과정을 따라가 봅니다. 시나리오 `Upload`, `FileToJob`, `Convert`는 아래 [연결 단서의 위치](#연결-단서의-위치)의 예시와 같습니다.
 
 ```text
 1.000  1  1 I Uploader: upload begin file=1
@@ -670,37 +759,37 @@ def connect_stages(scenario_link, root, collected_by_scenario):
 
 | `CollectedScenario` | start | 가진 ID | 상태 |
 |---|---|---|---|
-| `upload` | 1.0 | `file_id={1}` | `ok` |
-| `file_to_job` | 1.2 | `file_id={1}`, `job_id={11}` | `ok` |
-| `convert` ① | 1.4 | `job_id={11}` | `ok` |
-| `convert` ② | 1.5 | `job_id={12}` | `incomplete` |
+| `Upload` | 1.0 | `file_id={1}` | `ok` |
+| `FileToJob` | 1.2 | `file_id={1}`, `job_id={11}` | `ok` |
+| `Convert` ① | 1.4 | `job_id={11}` | `ok` |
+| `Convert` ② | 1.5 | `job_id={12}` | `incomplete` |
 
-"가진 ID"는 `field_values()`가 start, end, 중간 event(`EventGroup` 포함)에서 모은 값의 집합입니다. 그래서 단서가 구간의 어느 줄에 있든 연결 방법은 같습니다.
+"가진 ID"는 `field_values()`가 start, end, 중간 event(로그 묶음 포함)에서 모은 값의 집합입니다. 그래서 단서가 구간의 어느 줄에 있든 연결 방법은 같습니다.
 
 **2단계: `CollectedScenario` → `CollectedScenarioLink` (`connect_stages`).** `root`의 `CollectedScenario`마다 `CollectedScenarioLink`를 하나 만들고 `rules`를 선언 순서대로 처리합니다.
 
 ```python
-ScenarioLink("example", root="upload", rules=(
-    LinkRule("upload", "file_to_job", match=(same_id("file_id"), starts_within(10))),
-    LinkRule("file_to_job", "convert", match=(same_id("job_id"), starts_within(10))),
+ScenarioLink("example", root=Upload, rules=(
+    LinkRule(Upload, FileToJob, match=(same_id("file_id"), starts_within(10))),
+    LinkRule(FileToJob, Convert, match=(same_id("job_id"), starts_within(10))),
 ))
 ```
 
 | 순서 | 비교 | `same_id` | `starts_within(10)` | 결과 |
 |---|---|---|---|---|
-| 시작 | - | - | - | `upload`를 담음 |
-| 첫 번째 `LinkRule` | `upload` ↔ `file_to_job` | `{1}∩{1}` 있음 | 0.2초 | 연결 |
-| 두 번째 `LinkRule` | `file_to_job` ↔ `convert` ① | `{11}∩{11}` 있음 | 0.2초 | 연결 |
-| 두 번째 `LinkRule` | `file_to_job` ↔ `convert` ② | `{11}∩{12}` 없음 | - | 제외 |
+| 시작 | - | - | - | `Upload`를 담음 |
+| 첫 번째 `LinkRule` | `Upload` ↔ `FileToJob` | `{1}∩{1}` 있음 | 0.2초 | 연결 |
+| 두 번째 `LinkRule` | `FileToJob` ↔ `Convert` ① | `{11}∩{11}` 있음 | 0.2초 | 연결 |
+| 두 번째 `LinkRule` | `FileToJob` ↔ `Convert` ② | `{11}∩{12}` 없음 | - | 제외 |
 
 ```mermaid
 flowchart LR
-    upload["upload<br/>file_id=1"] -->|file_id 일치| file_to_job["file_to_job<br/>file_id=1, job_id=11"]
-    file_to_job -->|job_id 일치| convert_first["convert ①<br/>job_id=11"]
-    file_to_job -.->|job_id 불일치| convert_second["convert ②<br/>job_id=12"]
+    upload["Upload<br/>file_id=1"] -->|file_id 일치| file_to_job["FileToJob<br/>file_id=1, job_id=11"]
+    file_to_job -->|job_id 일치| convert_first["Convert ①<br/>job_id=11"]
+    file_to_job -.->|job_id 불일치| convert_second["Convert ②<br/>job_id=12"]
 ```
 
-두 번째 `LinkRule`은 **앞에서 연결된 `file_to_job`만** 출발점으로 삼습니다. `upload`와 `convert`에 공통 ID가 없어도 이어지는 이유입니다.
+두 번째 `LinkRule`은 **앞에서 연결된 `FileToJob`만** 출발점으로 삼습니다. `Upload`와 `Convert`에 공통 ID가 없어도 이어지는 이유입니다.
 
 #### 연결 조건
 
@@ -722,78 +811,73 @@ flowchart LR
 
 | 단서의 위치 | 표현 방법 |
 |---|---|
-| 두 ID를 잇는 **별도 로그** | 그 로그를 단일 로그 `Scenario`로 만들고 `ScenarioLink`의 중간 단계로 넣음 |
+| 두 ID를 잇는 **별도 로그** | 그 로그를 `end_pattern`이 없는 시나리오 클래스로 만들고 `ScenarioLink`의 중간 단계로 넣음 |
 | 다음 단계의 **start/end 로그 안** | 해당 정규식에서 두 ID를 모두 추출 |
-| 다음 단계의 **중간 로그 안** | 그 단계의 `mid_events`에 추가. 구간을 찾을 `key`도 같은 줄에 있어야 함 |
+| 다음 단계의 **중간 로그 안** | 그 단계의 클래스에 `MidEvent`로 추가. 구간을 찾을 `key`도 같은 줄에 있어야 함 |
 | ID가 아닌 값 (파일명, 크기 등) | 값을 named group으로 추출해 `same_id`로 비교, 변환이 필요하면 조건 함수를 직접 작성 |
 
 ```python
 # 연결 예시: 이름과 로그 문구는 모두 가상
-UPLOAD = Scenario(
-    "upload",
-    start=Pattern(("Uploader",), r"upload begin file=(?P<file_id>\d+)"),
-    end=Pattern(("Uploader",), r"upload end file=(?P<file_id>\d+)"),
-    key="file_id",
-)
-DOWNLOAD = Scenario(
-    "download",
-    start=Pattern(("Downloader",), r"download begin file=(?P<file_id>\d+)"),
-    end=Pattern(("Downloader",), r"download end file=(?P<file_id>\d+)"),
-    key="file_id",
-)
+class Upload(CollectedScenario):
+    start_pattern = Pattern(("Uploader",), r"upload begin file=(?P<file_id>\d+)")
+    end_pattern = Pattern(("Uploader",), r"upload end file=(?P<file_id>\d+)")
+    key = "file_id"
 
-# 별도 로그: file_id와 job_id를 잇는 한 줄
-FILE_TO_JOB = Scenario(
-    "file_to_job",
-    start=Pattern(("JobQueue",), r"map file=(?P<file_id>\d+) -> job=(?P<job_id>\d+)"),
-)
-CONVERT = Scenario(
-    "convert",
-    start=Pattern(("Converter",), r"convert begin job=(?P<job_id>\d+)"),
-    end=Pattern(("Converter",), r"convert end job=(?P<job_id>\d+)"),
-    key="job_id",
-)
 
-# 중간 로그 안의 단서: publish 구간의 mid_events에서 job_id를 추출
-PUBLISH = Scenario(
-    "publish",
-    start=Pattern(("Publisher",), r"publish begin publish=(?P<publish_id>\d+)"),
-    end=Pattern(("Publisher",), r"publish end publish=(?P<publish_id>\d+)"),
-    key="publish_id",
-    mid_events={
-        "input_job": Pattern(("Publisher",), r"publish input publish=(?P<publish_id>\d+) from=(?P<job_id>\d+)"),
-    },
-)
+class Download(CollectedScenario):
+    start_pattern = Pattern(("Downloader",), r"download begin file=(?P<file_id>\d+)")
+    end_pattern = Pattern(("Downloader",), r"download end file=(?P<file_id>\d+)")
+    key = "file_id"
+
+
+class FileToJob(CollectedScenario):  # 별도 로그: file_id와 job_id를 잇는 한 줄
+    start_pattern = Pattern(("JobQueue",), r"map file=(?P<file_id>\d+) -> job=(?P<job_id>\d+)")
+
+
+class Convert(CollectedScenario):
+    start_pattern = Pattern(("Converter",), r"convert begin job=(?P<job_id>\d+)")
+    end_pattern = Pattern(("Converter",), r"convert end job=(?P<job_id>\d+)")
+    key = "job_id"
+
+
+class Publish(CollectedScenario):
+    start_pattern = Pattern(("Publisher",), r"publish begin publish=(?P<publish_id>\d+)")
+    end_pattern = Pattern(("Publisher",), r"publish end publish=(?P<publish_id>\d+)")
+    key = "publish_id"
+    # 중간 로그 안의 단서: job_id를 추출
+    input_job = MidEvent(Pattern(("Publisher",), r"publish input publish=(?P<publish_id>\d+) from=(?P<job_id>\d+)"))
+
 
 # 공통 뒷부분은 한 번만 정의하고, 시작 단계가 다른 ScenarioLink에서 재사용
 CONVERT_AND_PUBLISH_RULES = (
-    LinkRule("file_to_job", "convert", match=(same_id("job_id"), starts_within(10))),
-    LinkRule("convert", "publish", match=(same_id("job_id"), starts_within(10))),
+    LinkRule(FileToJob, Convert, match=(same_id("job_id"), starts_within(10))),
+    LinkRule(Convert, Publish, match=(same_id("job_id"), starts_within(10))),
 )
 UPLOAD_LINK = ScenarioLink(
     "upload_link",
-    root="upload",
+    root=Upload,
     rules=(
-        LinkRule("upload", "file_to_job", match=(same_id("file_id"), starts_within(10))),
+        LinkRule(Upload, FileToJob, match=(same_id("file_id"), starts_within(10))),
         *CONVERT_AND_PUBLISH_RULES,
     ),
 )
 DOWNLOAD_LINK = ScenarioLink(
     "download_link",
-    root="download",
+    root=Download,
     rules=(
-        LinkRule("download", "file_to_job", match=(same_id("file_id"), starts_within(10))),
+        LinkRule(Download, FileToJob, match=(same_id("file_id"), starts_within(10))),
         *CONVERT_AND_PUBLISH_RULES,
     ),
 )
 ```
 
-별도 로그가 중간 단계로 남으므로, 연결이 끊기면 `missing`을 보고 연결 로그가 없는지(`file_to_job`부터 빠짐) 다음 단계가 없는지(`convert`부터 빠짐) 구분할 수 있습니다.
+별도 로그가 중간 단계로 남으므로, 연결이 끊기면 `missing`을 보고 연결 로그가 없는지(`FileToJob`부터 빠짐) 다음 단계가 없는지(`Convert`부터 빠짐) 구분할 수 있습니다.
 
 #### 연결을 정의할 때 주의할 점
 
 - **순서:** `rules`는 앞 단계부터 적습니다. 아직 나오지 않은 단계를 `source`로 쓰면 `KeyError`가 발생합니다.
-- **`destination` 이름 오타:** 오류 없이 항상 `missing`이 됩니다. 연결할 `Scenario`를 `SCENARIOS`에서 빠뜨려도 마찬가지입니다.
+- **`SCENARIOS`에서 빠뜨림:** 연결할 시나리오 클래스가 `SCENARIOS`에 없으면 수집되지 않아 오류 없이 항상 `missing`이 됩니다.
+- **`same_id`의 필드 이름 오타:** `key`와 달리 검사하지 않으므로, 오류 없이 항상 `missing`이 됩니다.
 - **너무 넓은 단서:** 카메라 번호처럼 여러 작업이 공유하는 값만으로 연결하면 무관한 작업까지 모두 연결됩니다. 작업마다 고유한 값을 씁니다.
 
 ### 4.6 카메라 정의 예시
@@ -805,7 +889,7 @@ DOWNLOAD_LINK = ScenarioLink(
 from dataclasses import dataclass
 
 from ..link import same_id, starts_within
-from ..model import ScenarioLink, EventGroup, LinkRule, Pattern, Scenario
+from ..model import CollectedEventGroup, CollectedScenario, LinkRule, MidEvent, MidGroup, Pattern, ScenarioLink
 
 
 @dataclass(frozen=True)
@@ -816,105 +900,111 @@ class ImageMetadata:
     width: int | None
 
 
-def to_image_metadata(fields):
-    def to_int(field_name):
-        return int(fields[field_name]) if field_name in fields else None
+class ImageMetadataGroup(CollectedEventGroup):  # 프레임마다 여러 로그를 ImageMetadata 하나로 조립
+    split_by = "frame"
+    sensor = MidEvent(Pattern(("CameraHal",), r"req=(?P<request_id>\d+) frame=(?P<frame>\d+) iso=(?P<iso>\d+) exp=(?P<exposure_us>\d+)"))
+    size = MidEvent(Pattern(("ImageReader",), r"req=(?P<request_id>\d+) frame=(?P<frame>\d+) w=(?P<width>\d+)"))
 
-    return ImageMetadata(to_int("frame"), to_int("iso"), to_int("exposure_us"), to_int("width"))
+    @staticmethod
+    def build(fields):
+        def to_int(field_name):
+            return int(fields[field_name]) if field_name in fields else None
+
+        return ImageMetadata(to_int("frame"), to_int("iso"), to_int("exposure_us"), to_int("width"))
 
 
-IMAGE_METADATA = EventGroup(
-    "image_metadata",
-    mid_events={
-        "sensor": Pattern(("CameraHal",), r"req=(?P<request_id>\d+) frame=(?P<frame>\d+) iso=(?P<iso>\d+) exp=(?P<exposure_us>\d+)"),
-        "size": Pattern(("ImageReader",), r"req=(?P<request_id>\d+) frame=(?P<frame>\d+) w=(?P<width>\d+)"),
-    },
-    build=to_image_metadata,
-    split_by="frame",
-)
+class Capture(CollectedScenario):  # 조건 없는 기준 시나리오: 전체 촬영 수와 분류 누락 확인에 사용
+    start_pattern = Pattern(("CameraApp",), r"shutter clicked req=(?P<request_id>\d+)")
+    end_pattern = Pattern(("CameraApp",), r"capture done req=(?P<request_id>\d+)")
+    key = "request_id"
+    image_metadata = MidGroup(ImageMetadataGroup)
 
-CAPTURE_START = Pattern(("CameraApp",), r"shutter clicked req=(?P<request_id>\d+)")
-CAPTURE_END = Pattern(("CameraApp",), r"capture done req=(?P<request_id>\d+)")
-HDR_MERGE = Pattern(("HdrEngine",), r"hdr merge req=(?P<request_id>\d+)")
 
-# 조건 없는 기준 시나리오: 전체 촬영 수와 분류 누락 확인에 사용
-CAPTURE = Scenario("capture", CAPTURE_START, CAPTURE_END, key="request_id", groups=(IMAGE_METADATA,))
+class CaptureHdr(Capture):  # start/end는 물려받고 중간 로그로 구분되는 시나리오
+    hdr_merge = MidEvent(Pattern(("HdrEngine",), r"hdr merge req=(?P<request_id>\d+)"))
 
-# start/end는 같고 중간 로그로 구분되는 시나리오
-CAPTURE_HDR = Scenario(
-    "capture_hdr", CAPTURE_START, CAPTURE_END, key="request_id",
-    mid_events={"hdr_merge": HDR_MERGE},
-    groups=(IMAGE_METADATA,),
-    when=lambda collected: "hdr_merge" in collected.mid_events,
-)
+    def when(self):
+        return bool(self.hdr_merge)
 
-# 후처리 start가 request_id와 postprocess_id를 잇는 인계 로그 역할을 함
-POSTPROCESS = Scenario(
-    "postprocess",
-    Pattern(("PostProc",), r"job start ppp=(?P<postprocess_id>\d+) req=(?P<request_id>\d+)"),
-    Pattern(("PostProc",), r"job done ppp=(?P<postprocess_id>\d+)"),
-    key="postprocess_id",
-)
-SAVE = Scenario(
-    "save",
-    Pattern(("MediaSaver",), r"save start ppp=(?P<postprocess_id>\d+)"),
-    Pattern(("MediaSaver",), r"save done ppp=(?P<postprocess_id>\d+)"),
-    key="postprocess_id",
-)
 
-# 단일 로그 이벤트
-CAMERA_ERROR = Scenario("camera_error", Pattern(("CameraService",), r"error code=(?P<error_code>\d+)"))
+class Postprocess(CollectedScenario):  # start가 request_id와 postprocess_id를 잇는 인계 로그 역할을 함
+    start_pattern = Pattern(("PostProc",), r"job start ppp=(?P<postprocess_id>\d+) req=(?P<request_id>\d+)")
+    end_pattern = Pattern(("PostProc",), r"job done ppp=(?P<postprocess_id>\d+)")
+    key = "postprocess_id"
+
+
+class Save(CollectedScenario):
+    start_pattern = Pattern(("MediaSaver",), r"save start ppp=(?P<postprocess_id>\d+)")
+    end_pattern = Pattern(("MediaSaver",), r"save done ppp=(?P<postprocess_id>\d+)")
+    key = "postprocess_id"
+
+
+class CameraError(CollectedScenario):  # 단일 로그 이벤트
+    start_pattern = Pattern(("CameraService",), r"error code=(?P<error_code>\d+)")
+
 
 PHOTO_LINK = ScenarioLink(
     "photo",
-    root="capture",
+    root=Capture,
     rules=(
-        LinkRule("capture", "postprocess", match=(same_id("request_id"), starts_within(10))),
-        LinkRule("postprocess", "save", match=(same_id("postprocess_id"), starts_within(30))),
+        LinkRule(Capture, Postprocess, match=(same_id("request_id"), starts_within(10))),
+        LinkRule(Postprocess, Save, match=(same_id("postprocess_id"), starts_within(30))),
     ),
     closed_by=Pattern(("CameraService",), r"camera closed"),
 )
 
-SCENARIOS = [CAPTURE, CAPTURE_HDR, POSTPROCESS, SAVE, CAMERA_ERROR]
+SCENARIOS = [Capture, CaptureHdr, Postprocess, Save, CameraError]
 SCENARIO_LINKS = [PHOTO_LINK]
 ```
 
 ```python
 # metrics/camera.py
-def shutter_to_saved_ms(collected_link):
-    capture = collected_link.stages["capture"][0]
-    saves = collected_link.stages["save"]
+from ..model import CollectedScenario, CollectedScenarioLink
+from ..scenarios.camera import PHOTO_LINK, Capture, CaptureHdr, Postprocess, Save
+
+
+def total_ms(collected: CollectedScenario):
+    return collected.elapsed_ms(collected.start, collected.end)
+
+
+def frame_count(collected: Capture):
+    return len(collected.image_metadata)
+
+
+def hdr_merge_to_end_ms(collected: CaptureHdr):
+    return collected.elapsed_ms(collected.hdr_merge, collected.end)
+
+
+def shutter_to_saved_ms(collected_link: CollectedScenarioLink):
+    capture = collected_link.stage(Capture)[0]
+    saves = collected_link.stage(Save)
     if not saves:
         return None
     last_saved_timestamp = max(save.end.timestamp for save in saves)
     return round((last_saved_timestamp - capture.start.timestamp) * 1000, 3)
 
 
-def postprocess_ms_per_frame(collected_link):  # capture에서 만든 ImageMetadata를 다른 단계의 계산에 재사용
-    postprocesses = collected_link.stages["postprocess"]
-    frames = collected_link.stages["capture"][0].groups["image_metadata"]
+def postprocess_ms_per_frame(collected_link: CollectedScenarioLink):  # Capture에서 만든 ImageMetadata를 다른 단계의 계산에 재사용
+    postprocesses = collected_link.stage(Postprocess)
+    frames = collected_link.stage(Capture)[0].image_metadata
     if not postprocesses or not frames:
         return None
-    return round(postprocesses[0].elapsed_ms("start", "end") / len(frames), 3)
+    return round(total_ms(postprocesses[0]) / len(frames), 3)
 
 
-TOTAL_TIME_METRICS = {"total_ms": lambda collected: collected.elapsed_ms("start", "end")}
-CAPTURE_METRICS = TOTAL_TIME_METRICS | {
-    "frame_count": lambda collected: collected.count("image_metadata.sensor"),
-}
-CAPTURE_HDR_METRICS = CAPTURE_METRICS | {
-    "hdr_merge_to_end_ms": lambda collected: collected.elapsed_ms("hdr_merge", "end"),
-}
+TOTAL_TIME_METRICS = {"total_ms": total_ms}
+CAPTURE_METRICS = TOTAL_TIME_METRICS | {"frame_count": frame_count}
+CAPTURE_HDR_METRICS = CAPTURE_METRICS | {"hdr_merge_to_end_ms": hdr_merge_to_end_ms}
 
-# 시나리오 이름 -> metric 이름 -> 계산
+# 시나리오 클래스 -> metric 이름 -> 계산
 SCENARIO_METRICS = {
-    "capture": CAPTURE_METRICS,
-    "capture_hdr": CAPTURE_HDR_METRICS,
-    "postprocess": TOTAL_TIME_METRICS,
-    "save": TOTAL_TIME_METRICS,
+    Capture: CAPTURE_METRICS,
+    CaptureHdr: CAPTURE_HDR_METRICS,
+    Postprocess: TOTAL_TIME_METRICS,
+    Save: TOTAL_TIME_METRICS,
 }
 LINK_METRICS = {
-    "photo": {
+    PHOTO_LINK.name: {
         "shutter_to_saved_ms": shutter_to_saved_ms,
         "postprocess_ms_per_frame": postprocess_ms_per_frame,
     },
@@ -923,35 +1013,31 @@ LINK_METRICS = {
 
 #### metric이 사용하는 이름
 
-`elapsed_ms`, `value`, `count`가 받는 문자열은 대부분 클래스의 필드가 아니라 **수집을 정의할 때 붙인 이름**입니다. `"start"`와 `"end"`만 `CollectedScenario`의 실제 필드 이름입니다.
-
-| 문자열 | 정체 | 이름을 정하는 곳 |
-|---|---|---|
-| `"start"`, `"end"` | `CollectedScenario`의 필드 | 모델에 고정됨 |
-| `"hdr_merge"` | `mid_events`의 키 | `Scenario.mid_events` |
-| `"image_metadata.sensor"` | `mid_events`의 키 (`그룹 이름.로그 이름`) | `EventGroup.name` + `EventGroup.mid_events`의 키 |
-| `"iso"` | `Event.fields`의 키 | `Pattern` 정규식의 `(?P<iso>...)` |
-
-이름은 수집 정의에서 수집 결과로 그대로 전달되고, metric은 그 이름으로 값을 찾습니다.
+metric은 수집된 값을 문자열이 아니라 **시나리오 클래스에 적은 필드**로 읽습니다. 필드 이름은 시나리오가 정하므로, 같은 `Pattern`이라도 시나리오마다 역할에 맞는 다른 이름을 붙일 수 있습니다.
 
 ```text
-Scenario(mid_events={"hdr_merge": Pattern})
-    → CollectedScenario(mid_events={"hdr_merge": [Event, ...]})
-    → collected.elapsed_ms("hdr_merge", "end")
-        =  collected.end.timestamp - collected.mid_events["hdr_merge"][0].timestamp
-
-collected.value("image_metadata.sensor", "iso", int)
-    =  int(collected.mid_events["image_metadata.sensor"][0].fields["iso"])
+class CaptureHdr(Capture):
+    hdr_merge = MidEvent(Pattern(...))
+        → 수집:   collected.mid_events["hdr_merge"] = [Event, ...]
+        → metric: collected.hdr_merge
+        → JSONL:  "mid_events": {"hdr_merge": [...]}
 ```
 
-이름이 틀리면 다음과 같이 됩니다. 앞의 세 경우는 실제로 로그가 없었던 것과 구분되지 않습니다.
+이름을 잘못 쓰면 로그가 없었던 경우와 구분되는 오류가 납니다.
 
-| 틀린 이름 | 결과 |
+| 잘못 쓴 곳 | 결과 |
 |---|---|
-| `collected.elapsed_ms("hdr_marge", "end")` | `None` |
-| `collected.count("hdr_marge")` | `0` |
-| `collected.value("hdr_marge", "iso")` | `None` |
-| `collected.value("image_metadata.sensor", "isoo")` | `KeyError`. `measure`에서는 그 metric만 오류로 기록 |
+| metric에서 필드 이름 오타 (`collected.hdr_marge`) | `AttributeError`. 그 metric만 오류로 기록 |
+| 그 시나리오에 없는 필드 (`Capture` 객체의 `hdr_merge`) | 위와 같음 |
+| 연결에 없는 시나리오 (`collected_link.stage(CameraError)`) | `KeyError`. 그 metric만 오류로 기록 |
+| 시나리오 클래스의 설정 이름 오타 (`timeout_second = 5`) | `TypeError`. 실행을 시작하지 않음 |
+| 이미 쓰는 이름의 필드 (`status = MidEvent(...)`) | 위와 같음 |
+| 정규식에 없는 `key`나 `split_by` (`key = "request"`) | `TypeError`. 실행을 시작하지 않음 |
+| 정규식 필드 이름 오타 (`collected.value(events, "isoo")`) | `KeyError`. 그 metric만 오류로 기록 |
+
+정규식의 named group은 문자열로 남습니다. 값을 자주 쓰는 로그는 `ImageMetadata`처럼 로그 묶음 클래스의 `build`로 객체를 만들어 `collected.image_metadata[0].data.iso`로 읽습니다.
+
+metric 함수의 인자에 `collected: CaptureHdr`처럼 타입을 적으면 편집기의 자동 완성을 쓸 수 있습니다. `lambda`에는 타입을 적을 수 없으므로 필드를 쓰는 metric은 `def`로 작성합니다.
 
 #### 복잡한 metric 작성하기
 
@@ -959,35 +1045,33 @@ metric은 성능에 한정되지 않으며, 수집 결과로 계산한 부가정
 
 | 복잡도 | 방법 |
 |---|---|
-| 한 줄 | lambda |
-| 조건, 반복, 예외 상황이 있음 | 일반 함수(`def`) |
+| 대부분 | 일반 함수(`def`) |
 | 기준값만 다른 계산이 반복됨 | 함수를 만들어 주는 함수 |
 | 여러 metric이 같은 중간 계산을 씀 | 공통 부분을 일반 함수로 빼서 각각 호출. metric끼리 결과를 참조하면 계산 순서를 관리해야 하므로 피함 |
 
 ```python
 # 복잡한 metric 예시: 기준값은 임의로 정함
-def max_frame_gap_ms(collected):
+def max_frame_gap_ms(collected: Capture):
     """프레임 사이의 가장 긴 간격. 프레임이 2개 미만이면 None"""
-    frame_events = collected.mid_events.get("image_metadata.sensor", [])
-    timestamps = [event.timestamp for event in frame_events]
+    timestamps = [event.timestamp for image in collected.image_metadata for event in image.sensor]
     if len(timestamps) < 2:
         return None
     gaps = [later - earlier for earlier, later in zip(timestamps, timestamps[1:])]
     return round(max(gaps) * 1000, 3)
 
 
-def slower_than(from_event, to_event, limit_ms):
+def slower_than(calculate_ms, limit_ms):
     def is_slower(collected):
-        elapsed_ms = collected.elapsed_ms(from_event, to_event)
+        elapsed_ms = calculate_ms(collected)
         return None if elapsed_ms is None else elapsed_ms > limit_ms
     return is_slower
 
 
 DETAILED_HDR_METRICS = {
-    "total_ms": lambda collected: collected.elapsed_ms("start", "end"),
+    "total_ms": total_ms,
     "max_frame_gap_ms": max_frame_gap_ms,
-    "is_slow": slower_than("start", "end", 150),
-    "is_hdr_merge_slow": slower_than("hdr_merge", "end", 50),
+    "is_slow": slower_than(total_ms, 150),
+    "is_hdr_merge_slow": slower_than(hdr_merge_to_end_ms, 50),
 }
 ```
 
@@ -995,12 +1079,12 @@ DETAILED_HDR_METRICS = {
 
 | 복잡해진 이유 | 둘 곳 |
 |---|---|
-| 여러 로그를 짝짓거나 타입을 변환하는 코드가 많음 | `EventGroup.build` |
+| 여러 로그를 짝짓거나 타입을 변환하는 코드가 많음 | 로그 묶음 클래스의 `build` |
 | 촬영과 저장처럼 여러 단계의 데이터가 필요함 | `LINK_METRICS` |
 | 평균이나 p95처럼 여러 수집 결과가 필요함 | 출력 단계의 집계 |
 | 여러 시나리오에서 같은 기본 계산을 반복함 | `CollectedScenario`의 메서드 |
 
-분기나 반복이 있는 함수에는 테스트를 하나씩 둡니다. `CollectedScenario`를 직접 만들어 넣으면 로그 없이 테스트할 수 있습니다.
+분기나 반복이 있는 함수에는 테스트를 하나씩 둡니다. `Capture(start=Event(...), end=Event(...))`처럼 객체를 직접 만들어 넣으면 로그 없이 테스트할 수 있습니다.
 
 ### 4.7 실행과 출력
 
@@ -1029,28 +1113,34 @@ link_confirm = "wait"  # ScenarioLink를 확정하는 기준: wait, event
 ```python
 # config.py
 import tomllib  # Python 3.11 이상
+from dataclasses import dataclass, fields
 
 from .adb import CaptureMode
 from .model import LinkConfirm
 
-DEFAULTS = {"capture": CaptureMode.FILE, "link_confirm": LinkConfirm.WAIT}
+
+@dataclass(frozen=True)
+class Config:
+    capture: CaptureMode = CaptureMode.FILE
+    link_confirm: LinkConfirm = LinkConfirm.WAIT
 
 
 def load_config(path):
     try:
         with open(path, "rb") as config_file:
-            config = DEFAULTS | tomllib.load(config_file)
+            values = tomllib.load(config_file)
     except FileNotFoundError:
-        return DEFAULTS
-    if unknown := config.keys() - DEFAULTS.keys():  # 오타가 조용히 무시되지 않게 함
+        return Config()
+    choices_by_name = {config_field.name: config_field.type for config_field in fields(Config)}
+    if unknown := values.keys() - choices_by_name.keys():  # 오타가 조용히 무시되지 않게 함
         raise ValueError(f"알 수 없는 설정: {', '.join(sorted(unknown))}")
-    for name, default in DEFAULTS.items():
-        choices = type(default)
+    for name, value in values.items():
+        choices = choices_by_name[name]
         try:
-            config[name] = choices(config[name])  # 문자열은 여기서 enum으로 바꿈
+            values[name] = choices(value)  # 문자열은 여기서 enum으로 바꿈
         except ValueError:
-            raise ValueError(f"{name}는 {', '.join(choices)} 중 하나여야 함: {config[name]!r}") from None
-    return config
+            raise ValueError(f"{name}는 {', '.join(choices)} 중 하나여야 함: {value!r}") from None
+    return Config(**values)
 ```
 
 로그를 받는 방식을 한 번만 바꿀 때는 `--capture`를 지정합니다. 우선순위는 `--capture`, 설정 파일, 기본값 순서입니다.
@@ -1077,7 +1167,7 @@ CONFIG_PATH = "android_log_bench.toml"
 def metrics_for(collected):
     if isinstance(collected, CollectedScenarioLink):
         return LINK_METRICS.get(collected.scenario_link, {})
-    return SCENARIO_METRICS.get(collected.scenario, {})
+    return SCENARIO_METRICS.get(type(collected), {})
 
 
 def print_results(collected_results):
@@ -1085,7 +1175,8 @@ def print_results(collected_results):
         print(to_jsonl(collected, collected.measure(metrics_for(collected))), flush=True)
         if isinstance(collected, CollectedScenarioLink) and (unfinished := collected.unfinished_stages()):
             root = collected.stages[next(iter(collected.stages))][0]
-            print(f"끝나지 않음: {collected.scenario_link} {root.start.fields} {unfinished}", file=sys.stderr)
+            reasons = ", ".join(f"{stage_name}={reason}" for stage_name, reason in unfinished.items())
+            print(f"끝나지 않음: {collected.scenario_link} {root.start.fields} {reasons}", file=sys.stderr)
 
 
 def main(arguments=None):
@@ -1097,10 +1188,10 @@ def main(arguments=None):
         config = load_config(CONFIG_PATH)
     except ValueError as error:  # TOML 문법 오류도 포함
         argument_parser.error(f"{CONFIG_PATH}: {error}")
-    capture = CaptureMode(options.capture) if options.capture else config["capture"]
+    capture = CaptureMode(options.capture) if options.capture else config.capture
 
     def process_lines(raw_lines):
-        print_results(watch(parse(raw_lines, line_counts), SCENARIOS, SCENARIO_LINKS, config["link_confirm"]))
+        print_results(watch(parse(raw_lines, line_counts), SCENARIOS, SCENARIO_LINKS, config.link_confirm))
 
     line_counts = Counter()
     is_disconnected = False
@@ -1170,8 +1261,8 @@ class LiveLinker:
         self.collected_by_scenario = defaultdict(list)
 
     def add(self, collected):
-        self.collected_by_scenario[collected.scenario].append(collected)
-        if collected.scenario == self.scenario_link.root:
+        self.collected_by_scenario[type(collected)].append(collected)
+        if type(collected) is self.scenario_link.root:
             self.waiting_roots.append(collected)
 
     def tick(self, current_timestamp):
@@ -1181,8 +1272,8 @@ class LiveLinker:
         confirmed_links = self.confirm([root for root in self.waiting_roots if is_expired(root)])
         self.waiting_roots = [root for root in self.waiting_roots if not is_expired(root)]
         # 남은 root보다 먼저 시작한 결과는 버림
-        for scenario_name, collected_scenarios in self.collected_by_scenario.items():
-            self.collected_by_scenario[scenario_name] = [
+        for scenario, collected_scenarios in self.collected_by_scenario.items():
+            self.collected_by_scenario[scenario] = [
                 collected for collected in collected_scenarios if not is_expired(collected)
             ]
         return confirmed_links
@@ -1216,7 +1307,7 @@ def watch(log_lines, scenarios, scenario_links, confirm_by=LinkConfirm.WAIT, mat
                 yield from live_linker.tick(log_line.timestamp)
             elif scenario_link.closed_by and engine.search(scenario_link.closed_by, log_line) is not None:
                 # 진행 중인 구간도 incomplete로 꺼내야 끝나지 않은 단계로 알릴 수 있음
-                yield from add_to_linkers(engine.close(scenario_link.scenario_names()))
+                yield from add_to_linkers(engine.close(scenario_link.scenarios()))
                 yield from live_linker.close()
     yield from add_to_linkers(engine.close())
     for live_linker in live_linkers:
@@ -1334,7 +1425,7 @@ def read_from_queue(lines):
 어느 기준이든 끝나지 않은 단계가 있으면 표준 오류로 알리고, 결과에도 `missing`과 `status`로 남깁니다. 다음은 촬영 8의 셔터만 찍히고 카메라가 닫힌 경우입니다.
 
 ```text
-끝나지 않음: photo {'request_id': '8'} {'postprocess': 'missing', 'save': 'missing', 'capture': 'incomplete'}
+끝나지 않음: photo {'request_id': '8'} Postprocess=missing, Save=missing, Capture=incomplete
 ```
 
 - **종료 로그의 순서:** `event`는 종료 로그 뒤에 끝난 단계를 연결하지 않습니다. 카메라를 닫은 뒤에도 후처리나 저장이 계속되면 정상 촬영이 끝나지 않은 것으로 나오므로, 그 작업들이 모두 끝난 뒤 찍히는 로그를 `closed_by`로 써야 합니다.
@@ -1375,19 +1466,19 @@ def read_from_queue(lines):
 
 | `CollectedScenario` | ID | 상태 | metric |
 |---|---|---|---|
-| `capture` | req 7 | `ok` | `total_ms=200`, `frame_count=2` |
-| `capture_hdr` | req 7 | `ok` | `total_ms=200`, `frame_count=2`, `hdr_merge_to_end_ms=80` |
-| `capture` | req 8 | `ok` | `total_ms=200`, `frame_count=1` |
-| `camera_error` | code 5 | `ok` | 없음 |
-| `postprocess` | ppp 31, req 7 | `ok` | `total_ms=400` |
-| `save` | ppp 31 | `ok` | `total_ms=80` |
+| `Capture` | req 7 | `ok` | `total_ms=200`, `frame_count=2` |
+| `CaptureHdr` | req 7 | `ok` | `total_ms=200`, `frame_count=2`, `hdr_merge_to_end_ms=80` |
+| `Capture` | req 8 | `ok` | `total_ms=200`, `frame_count=1` |
+| `CameraError` | code 5 | `ok` | 없음 |
+| `Postprocess` | ppp 31, req 7 | `ok` | `total_ms=400` |
+| `Save` | ppp 31 | `ok` | `total_ms=80` |
 
 | `CollectedScenarioLink` | 빠진 단계 | metric |
 |---|---|---|
 | `photo` (req 7) | 없음 | `shutter_to_saved_ms=700`, `postprocess_ms_per_frame=200` |
-| `photo` (req 8) | `postprocess`, `save` | 모두 `None` |
+| `photo` (req 8) | `Postprocess`, `Save` | 모두 `None` |
 
-촬영 8은 `capture`에만 있으므로 HDR이 아니거나 아직 분류되지 않은 촬영입니다. 빠진 단계는 실제 실패, 로그 유실, 패턴 불일치 중 하나이므로 원인을 따로 확인해야 합니다.
+촬영 8은 `Capture`에만 있으므로 HDR이 아니거나 아직 분류되지 않은 촬영입니다. 빠진 단계는 실제 실패, 로그 유실, 패턴 불일치 중 하나이므로 원인을 따로 확인해야 합니다.
 
 ### 5.1 구간 수집
 
@@ -1397,8 +1488,8 @@ def read_from_queue(lines):
 sequenceDiagram
     participant L as 로그
     participant E as engine
-    participant C as capture 구간
-    participant H as capture_hdr 구간
+    participant C as Capture 구간
+    participant H as CaptureHdr 구간
     participant O as 결과
 
     L->>E: shutter clicked req=7
@@ -1413,11 +1504,11 @@ sequenceDiagram
     E->>H: 중간 event 추가
     L->>E: capture done req=7
     E->>C: 닫기
-    C->>O: CollectedScenario(capture, ok)
+    C->>O: Capture(ok)
     E->>H: 닫기
-    Note over H: EventGroup 조립, when 판정
+    Note over H: 로그 묶음 조립, when 판정
     alt when이 참
-        H->>O: CollectedScenario(capture_hdr, ok)
+        H->>O: CaptureHdr(ok)
     else when이 거짓
         Note over H: 결과를 내지 않음
     end
@@ -1440,9 +1531,9 @@ sequenceDiagram
     U->>C: 다음 셔터 가능
     P-)S: 인계 (postprocess_id=31)
     Note over C,S: 각 단계는 독립된 CollectedScenario로 수집됨
-    C->>J: capture CollectedScenario (request_id=7)
-    P->>J: postprocess CollectedScenario (request_id=7, postprocess_id=31)
-    S->>J: save CollectedScenario (postprocess_id=31)
+    C->>J: Capture (request_id=7)
+    P->>J: Postprocess (request_id=7, postprocess_id=31)
+    S->>J: Save (postprocess_id=31)
     J->>J: request_id로 연결, postprocess_id로 연결
     Note over J: CollectedScenarioLink(photo)
 ```
@@ -1482,15 +1573,16 @@ stateDiagram-v2
 | 결정 | 이유 |
 |---|---|
 | 시나리오를 YAML이 아닌 Python으로 정의 | 조건과 계산에 코드가 필요함. 비개발자가 직접 편집해야 한다면 다시 검토 |
-| 한 시나리오 안의 `variants` 대신 독립된 `Scenario` + `when` | 서로 영향 없이 추가하고 삭제할 수 있으며, end가 다른 경우도 표현됨. 한 촬영이 여러 시나리오에 해당할 수 있음 |
-| 조건 없는 기준 시나리오(`capture`) 유지 | 어느 종류로도 분류되지 않은 촬영과 중복 분류를 찾을 수 있음 |
+| 한 시나리오 안의 `variants` 대신 독립된 시나리오 클래스 + `when` | 서로 영향 없이 추가하고 삭제할 수 있으며, end가 다른 경우도 표현됨. 한 촬영이 여러 시나리오에 해당할 수 있음 |
+| 조건 없는 기준 시나리오(`Capture`) 유지 | 어느 종류로도 분류되지 않은 촬영과 중복 분류를 찾을 수 있음 |
 | 겹치면 기본적으로 추정하지 않고 `ambiguous`로 표시. 순서가 보장되는 시나리오만 `ends_in_order`로 짝지음 | 잘못된 값이 `ok`로 통계에 섞이는 것보다 측정을 포기하는 편이 안전함 |
 | 실패한 구간도 결과로 남김 | 실패가 빠지면 성능 통계가 실제보다 좋아 보임 |
+| 시나리오마다 클래스를 만들고, 클래스를 정의로 객체를 수집 결과로 사용 | 이름을 문자열로 두 번 적지 않아 오타가 로그 없음으로 오해되지 않음. 이름은 시나리오가 정하고 공통 부분은 상속으로 재사용함. 대신 `MidEvent`에 Python의 descriptor가 필요함 |
 | 수집과 metric을 완전히 분리 | 수집 결과는 사실이고 metric은 해석이라 바뀌는 시점이 다름. 시나리오를 고치지 않고 metric을 추가하거나 다시 계산할 수 있음 |
 | 실시간 처리를 ReactiveX가 아닌 제너레이터로 구성 | 구간 구분과 연결 규칙은 어차피 직접 작성해야 하고, 로그의 시각만 기준으로 삼아 저장된 로그도 같은 코드로 처리함. 여러 기기의 로그를 합치거나 구독하는 화면이 여러 개가 되면 다시 검토 |
 | 파이프라인을 `Stage` 같은 공통 클래스 없이 함수 호출로 연결 | 확장성은 단계 사이의 데이터 형식(`LogLine`, `CollectedScenario`, `CollectedScenarioLink`)과 정의의 분리에서 나옴. 새 단계는 같은 형식을 주고받는 제너레이터로 끼워 넣을 수 있고, 단계마다 입출력 타입이 달라 공통 클래스로 감싸도 순서를 자유롭게 바꿀 수 없음. 단계 구성을 코드 수정 없이 바꿔야 하면 다시 검토 |
 | 실시간 로그를 받는 방식을 `file`, `queue`, `queue-file` 중에서 고르게 하고 기본은 `file` | 분석이 느려도 logcat이 막히지 않아야 함. `file`은 스레드 없이 원본을 남기고, 분석이 밀려도 메모리를 쓰지 않음 |
-| 구간의 상태와 로그를 받는 방식을 문자열이 아닌 `StrEnum`으로 선언 | 가능한 값이 한 곳에 모이고, 이름을 잘못 쓰면 바로 오류가 남. JSON과 설정 파일에서는 문자열 그대로 읽고 씀 |
+| 구간의 상태, 로그를 받는 방식처럼 정해진 값을 문자열이 아닌 `StrEnum`으로 선언 | 가능한 값이 한 곳에 모이고, 이름을 잘못 쓰면 바로 오류가 남. JSON과 설정 파일에서는 문자열 그대로 읽고 씀 |
 | 저장된 로그와 실시간 로그를 `watch` 하나로 처리 | 저장된 로그에도 끝나지 않은 촬영이 있어 필요한 처리가 같음. 재분석 결과가 실시간 결과와 어긋나지 않음 |
 | `ScenarioLink`를 바로 확정하지 않고 `wait_seconds`나 종료 이벤트까지 기다림 | 단계가 몇 번 일어날지 모르므로, 빨리 확정하면 나머지를 놓쳐 틀린 값이 나옴 |
 | 기본 계산은 `CollectedScenario`에, metric 정의는 밖에 둠 | 자기 데이터만 쓰는 계산은 재사용하고, 특정 시나리오의 지식은 공통 클래스에 넣지 않음 |
@@ -1499,23 +1591,25 @@ stateDiagram-v2
 | `logcat_tags`를 기록만 하고 매칭에는 쓰지 않음 | 태그가 다른 유사 로그를 놓치지 않기 위함. 실제 로그로 검증한 뒤 `match_tags`로 켬 |
 | 다른 단계의 데이터를 복사하지 않고 참조 | 원본이 하나라서 값이 어긋나지 않음 |
 
-### EventGroup과 Scenario의 선택 기준
+### 로그 묶음과 시나리오의 선택 기준
 
-- **`EventGroup`:** 항상 구간 안에서 찍히고 구간의 `key`가 함께 찍히는 로그 묶음
-- **별도 `Scenario` + `LinkRule`:** 구간이 끝난 뒤에도 찍히거나, 다른 ID만 있거나, 자체 소요 시간을 재야 하는 경우
+- **로그 묶음 클래스:** 항상 구간 안에서 찍히고 구간의 `key`가 함께 찍히는 로그 묶음
+- **별도 시나리오 클래스 + `LinkRule`:** 구간이 끝난 뒤에도 찍히거나, 다른 ID만 있거나, 자체 소요 시간을 재야 하는 경우
 
 ## 7. 알려진 한계
 
-- **그룹 event의 중복 출력:** `CollectedEventGroup.events`는 `mid_events`와 같은 `Event`를 참조하므로, JSONL에는 같은 로그가 두 번 나옵니다. 로그 수는 `mid_events`로 셉니다.
+- **묶인 event의 중복 출력:** 로그 묶음의 `mid_events`는 시나리오의 `mid_events`와 같은 `Event`를 참조하므로, JSONL에는 같은 로그가 두 번 나옵니다. 로그 수는 시나리오의 `mid_events`로 셉니다.
 - **조건부 시나리오의 실패:** `when`의 근거 로그가 찍히기 전에 끊긴 구간과 `ambiguous` 구간은 기준 시나리오에만 남습니다.
-- **집계:** 전체 촬영 수는 `capture`로만 세야 합니다. 모든 시나리오를 합하면 중복 집계됩니다.
-- **ID가 없는 중간 event와 end:** `key`를 지정한 시나리오에서는 버려집니다.
-- **end 뒤에 도착한 중간 event:** 버려집니다. 필요하면 별도 `Scenario`로 만들어 연결합니다.
+- **집계:** 전체 촬영 수는 `Capture`로만 세야 합니다. 모든 시나리오를 합하면 중복 집계됩니다.
+- **ID가 없는 중간 event와 end:** `key`를 지정한 시나리오에서는 쓸 수 없습니다. 정규식에 `key`가 없으면 클래스를 만들 때 오류가 나고, 선택적으로 추출해 값이 비면 그 줄은 버려집니다.
+- **end 뒤에 도착한 중간 event:** 버려집니다. 필요하면 별도 시나리오 클래스로 만들어 연결합니다.
 - **반복된 중간 event:** `elapsed_ms`와 `value`는 첫 번째 것만 사용합니다.
-- **EventGroup의 같은 필드:** 여러 로그에 있으면 `mid_events` 선언 순서상 나중 값이 남습니다. 의미가 다르면 필드 이름을 나눕니다.
-- **예약된 이름:** `start`와 `end`는 중간 event 이름으로 쓸 수 없습니다.
-- **이름 불일치:** metric 정의는 시나리오와 중간 event를 이름으로 참조합니다. 시나리오 이름이 틀리면 metric이 비고, 중간 event 이름이 틀리면 `None`이나 0이 되며 오류는 나지 않습니다 ([4.6](#metric이-사용하는-이름)). 시나리오마다 실제 로그 조각으로 결과를 확인하는 테스트가 필요합니다.
-- **예외:** metric 함수의 예외는 해당 metric에만 기록되지만, `when`, `match`, `EventGroup.build`에서 예외가 나면 전체 실행이 멈춥니다.
+- **로그 묶음의 같은 필드:** 여러 로그에 있으면 `MidEvent` 선언 순서상 나중 값이 남습니다. 의미가 다르면 필드 이름을 나눕니다.
+- **예약된 이름:** `start`, `end`, `status`처럼 `CollectedScenario`가 이미 쓰는 이름은 필드 이름으로 쓸 수 없습니다. 쓰면 클래스를 만들 때 오류가 납니다.
+- **`MidEvent` 공유:** `MidEvent`와 `MidGroup`은 필드마다 새로 만들어야 합니다. 객체 하나를 여러 필드에 쓰면 마지막 이름만 남습니다. `Pattern`과 로그 묶음 클래스는 공유해도 됩니다.
+- **클래스 이름:** 시나리오 클래스 이름이 JSONL의 `scenario` 값이 되므로, 이름을 바꾸면 이전 결과와 달라집니다. 한 번에 실행하는 시나리오끼리는 이름이 달라야 합니다.
+- **metric 누락:** `SCENARIO_METRICS`에 시나리오를 넣지 않으면 오류 없이 metric이 비어 나옵니다. 시나리오마다 실제 로그 조각으로 결과를 확인하는 테스트가 필요합니다.
+- **예외:** metric 함수의 예외는 해당 metric에만 기록되지만, `when`, `match`, `build`에서 예외가 나면 전체 실행이 멈춥니다.
 - **실시간에서 로그가 멈춘 경우:** 시간은 로그가 들어올 때만 흐릅니다. 로그가 끊기면 `timeout`과 `CollectedScenarioLink`가 나오지 않으므로, 필요하면 타이머에서 `tick`을 호출해야 합니다.
 - **`wait`의 연결 범위:** `root`보다 먼저 시작한 단계는 확정 전에 버려집니다. 그런 단계가 있으면 `link_confirm = "event"`를 사용합니다.
 - **여러 카메라:** `closed_by`는 카메라를 구분하지 않습니다. 동시에 여러 카메라를 쓰면 하나만 닫혀도 모든 촬영이 확정됩니다.
@@ -1534,7 +1628,7 @@ stateDiagram-v2
 
 1. **공통 ID:** 한 시나리오의 start, end, 중간 로그에 같은 ID가 찍히는가? 그 이름과 형식은 무엇인가? 없으면 연사를 구분할 수 없습니다.
 2. **연결 단서:** 앞뒤 단계를 잇는 값이 별도 로그나 다음 단계의 로그 안에 있는가? ([4.5](#연결-단서의-위치)) 없으면 시간, 순서, `process_id`/`thread_id`로 추정해야 하며 결과에 추정임을 표시해야 합니다.
-3. **메타데이터 위치:** 메타데이터 로그가 촬영 구간 안에서 구간의 `key`와 함께 찍히는가? 아니면 `EventGroup` 대신 별도 `Scenario`로 만듭니다.
+3. **메타데이터 위치:** 메타데이터 로그가 촬영 구간 안에서 구간의 `key`와 함께 찍히는가? 아니면 로그 묶음 대신 별도 시나리오 클래스로 만듭니다.
 4. **셔터 재입력:** 이전 촬영이 끝나기 전에 셔터를 다시 누를 수 있는가?
 5. **start의 고유성:** start로 쓸 로그가 촬영마다 정확히 한 번 찍히는가?
 6. **logcat 태그:** 같은 문구가 어떤 태그들로 찍히는가? `match_tags`를 켜도 결과가 같은가?
