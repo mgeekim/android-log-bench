@@ -193,7 +193,7 @@ classDiagram
     }
     class CollectedScenario {
         +str scenario
-        +str status
+        +IntervalStatus status
         +Event start
         +Event end
         +int start_count
@@ -204,6 +204,14 @@ classDiagram
         +value(event_name, field_name) object
         +count(event_name) int
         +measure(metrics) dict
+    }
+    class IntervalStatus {
+        <<enumeration>>
+        OPEN
+        OK
+        TIMEOUT
+        INCOMPLETE
+        AMBIGUOUS
     }
     class CollectedFlow {
         +str flow
@@ -217,6 +225,7 @@ classDiagram
     EventGroup *-- "1..*" Pattern : mid_events
     Flow *-- "1..*" Link
     Link ..> Scenario : 이름으로 참조
+    CollectedScenario --> IntervalStatus : status
     CollectedScenario *-- "1..*" Event
     CollectedScenario *-- "0..*" CollectedEventGroup : groups
     CollectedEventGroup o-- "1..*" Event : 같은 객체를 참조
@@ -236,6 +245,7 @@ classDiagram
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from enum import StrEnum
 
 
 @dataclass(frozen=True)
@@ -317,12 +327,20 @@ class CollectedEventGroup:
     data: object  # EventGroup.build의 결과
 
 
+class IntervalStatus(StrEnum):  # 의미는 5.3 참고. JSON에는 값이 그대로 문자열로 출력됨
+    OPEN = "open"
+    OK = "ok"
+    TIMEOUT = "timeout"
+    INCOMPLETE = "incomplete"
+    AMBIGUOUS = "ambiguous"
+
+
 @dataclass
 class CollectedScenario:
     scenario: str
     start: Event
     end: Event | None = None
-    status: str = "open"  # ok | timeout | incomplete | ambiguous
+    status: IntervalStatus = IntervalStatus.OPEN
     start_count: int = 1
     end_count: int = 0
     mid_events: dict[str, list[Event]] = field(default_factory=dict)  # 수집된 중간 로그
@@ -350,7 +368,7 @@ class CollectedScenario:
         return len(self.mid_events.get(event_name, []))
 
     def measure(self, metrics):
-        if self.status != "ok":
+        if self.status is not IntervalStatus.OK:
             return {}
         return calculate(metrics, self)
 
@@ -362,7 +380,7 @@ class CollectedFlow:
     missing: list[str]
 
     def measure(self, metrics):
-        if any(collected.status != "ok" for stage in self.stages.values() for collected in stage):
+        if any(collected.status is not IntervalStatus.OK for stage in self.stages.values() for collected in stage):
             return {}
         return calculate(metrics, self)
 ```
@@ -418,7 +436,7 @@ def parse(raw_lines, line_counts=None):
 # engine.py
 from collections import defaultdict
 
-from .model import CollectedEventGroup, CollectedScenario, Event
+from .model import CollectedEventGroup, CollectedScenario, Event, IntervalStatus
 
 
 class Engine:
@@ -439,7 +457,7 @@ class Engine:
     def tick(self, current_timestamp):
         for interval_id, (scenario, unfinished) in list(self.open_intervals.items()):
             while unfinished and current_timestamp - unfinished[0].start.timestamp > scenario.timeout_seconds:
-                yield from finish(scenario, unfinished.pop(0), "timeout")
+                yield from finish(scenario, unfinished.pop(0), IntervalStatus.TIMEOUT)
             if not unfinished:
                 del self.open_intervals[interval_id]
 
@@ -456,7 +474,7 @@ class Engine:
 
             if event_name == "start":
                 if scenario.end is None:
-                    yield from finish(scenario, CollectedScenario(scenario.name, event), "ok")
+                    yield from finish(scenario, CollectedScenario(scenario.name, event), IntervalStatus.OK)
                     continue
                 _, unfinished = self.open_intervals.setdefault(interval_id, (scenario, []))
                 for collected in unfinished:
@@ -477,12 +495,13 @@ class Engine:
                         del self.open_intervals[interval_id]
                     collected.end = event
                     is_certain = scenario.ends_in_order or collected.start_count == 1
-                    yield from finish(scenario, collected, "ok" if is_certain else "ambiguous")
+                    status = IntervalStatus.OK if is_certain else IntervalStatus.AMBIGUOUS
+                    yield from finish(scenario, collected, status)
 
     def close(self):
         for scenario, unfinished in self.open_intervals.values():
             for collected in unfinished:
-                yield from finish(scenario, collected, "incomplete")
+                yield from finish(scenario, collected, IntervalStatus.INCOMPLETE)
 
 
 def run(log_lines, scenarios, match_tags=False):
@@ -494,9 +513,9 @@ def run(log_lines, scenarios, match_tags=False):
 
 def finish(scenario, collected, status):
     collected.status = status
-    if status != "ambiguous":  # 여러 구간의 로그가 섞였으므로 조립하지 않음
+    if status is not IntervalStatus.AMBIGUOUS:  # 여러 구간의 로그가 섞였으므로 조립하지 않음
         build_groups(scenario, collected)
-    if scenario.when and (status == "ambiguous" or not scenario.when(collected)):
+    if scenario.when and (status is IntervalStatus.AMBIGUOUS or not scenario.when(collected)):
         return
     yield collected
 
@@ -1002,9 +1021,9 @@ capture = "file"  # file, queue, queue-file 중 하나
 # config.py
 import tomllib  # Python 3.11 이상
 
-from .adb import CAPTURE_MODES
+from .adb import CaptureMode
 
-DEFAULTS = {"capture": "file"}
+DEFAULTS = {"capture": CaptureMode.FILE}
 
 
 def load_config(path):
@@ -1015,9 +1034,10 @@ def load_config(path):
         return DEFAULTS
     if unknown := config.keys() - DEFAULTS.keys():  # 오타가 조용히 무시되지 않게 함
         raise ValueError(f"알 수 없는 설정: {', '.join(sorted(unknown))}")
-    if config["capture"] not in CAPTURE_MODES:
-        raise ValueError(f"capture는 {', '.join(CAPTURE_MODES)} 중 하나여야 함: {config['capture']!r}")
-    return config
+    try:
+        return config | {"capture": CaptureMode(config["capture"])}  # 문자열은 여기서 enum으로 바꿈
+    except ValueError:
+        raise ValueError(f"capture는 {', '.join(CaptureMode)} 중 하나여야 함: {config['capture']!r}") from None
 ```
 
 한 번만 다른 방식으로 실행할 때는 `--capture`를 지정합니다. 우선순위는 `--capture`, 설정 파일, 기본값 순서입니다.
@@ -1029,7 +1049,7 @@ import sys
 import time
 from collections import Counter
 
-from .adb import CAPTURE_MODES, open_logcat
+from .adb import CaptureMode, open_logcat
 from .config import load_config
 from .engine import run
 from .flow import join
@@ -1064,10 +1084,10 @@ def print_results(collected_results):
 def main(arguments=None):
     argument_parser = argparse.ArgumentParser(prog="android_log_bench")
     argument_parser.add_argument("log_file", nargs="?", help="저장된 로그. 없으면 adb logcat을 실행해 실시간으로 처리")
-    argument_parser.add_argument("--capture", choices=CAPTURE_MODES, help="실시간 로그를 받는 방식. 설정 파일보다 우선")
+    argument_parser.add_argument("--capture", choices=[mode.value for mode in CaptureMode], help="실시간 로그를 받는 방식. 설정 파일보다 우선")
     options = argument_parser.parse_args(arguments)
     try:
-        capture = options.capture or load_config(CONFIG_PATH)["capture"]
+        capture = CaptureMode(options.capture) if options.capture else load_config(CONFIG_PATH)["capture"]
     except ValueError as error:  # TOML 문법 오류도 포함
         argument_parser.error(f"{CONFIG_PATH}: {error}")
 
@@ -1080,7 +1100,7 @@ def main(arguments=None):
         else:
             log_path = time.strftime("logcat-%Y%m%d-%H%M%S.log")
             with open_logcat(capture, log_path) as (raw_lines, process):
-                if capture != "queue":
+                if capture is not CaptureMode.QUEUE:
                     print(f"원본 로그: {log_path}", file=sys.stderr)
                 print_results(watch(parse(raw_lines, line_counts), SCENARIOS, FLOWS))
                 is_disconnected = True  # 실시간 로그는 스스로 끝나지 않으므로 여기에 오면 끊긴 것
@@ -1201,14 +1221,20 @@ import subprocess
 import threading
 import time
 from contextlib import contextmanager, nullcontext
+from enum import StrEnum
 
 LOGCAT_COMMAND = ["adb", "logcat", "-T", "1", "-v", "threadtime", "-v", "epoch"]
-CAPTURE_MODES = ("file", "queue", "queue-file")
+
+
+class CaptureMode(StrEnum):
+    FILE = "file"
+    QUEUE = "queue"
+    QUEUE_FILE = "queue-file"
 
 
 @contextmanager
 def open_logcat(capture, log_path):  # (로그 줄, adb 프로세스)를 넘기고, 끝나면 adb를 종료
-    if capture == "file":
+    if capture is CaptureMode.FILE:
         with open(log_path, "xb") as output, open(log_path, "rb") as log_file:
             process = subprocess.Popen(LOGCAT_COMMAND, stdout=output)
             try:
@@ -1217,7 +1243,7 @@ def open_logcat(capture, log_path):  # (로그 줄, adb 프로세스)를 넘기�
                 stop(process)
         return
 
-    with open(log_path, "xb") if capture == "queue-file" else nullcontext() as output:
+    with open(log_path, "xb") if capture is CaptureMode.QUEUE_FILE else nullcontext() as output:
         with subprocess.Popen(LOGCAT_COMMAND, stdout=subprocess.PIPE) as process:
             # shortcut: 큐 크기에 제한이 없음, 분석이 계속 밀려 메모리가 부족해지면 file 방식을 사용
             lines = queue.SimpleQueue()
@@ -1424,6 +1450,7 @@ stateDiagram-v2
 | 실시간 처리를 ReactiveX가 아닌 제너레이터로 구성 | 구간 구분과 연결 규칙은 어차피 직접 작성해야 하고, 로그의 시각만 기준으로 삼아 저장된 로그와 같은 결과를 냄. 여러 기기의 로그를 합치거나 구독하는 화면이 여러 개가 되면 다시 검토 |
 | 파이프라인을 `Stage` 같은 공통 클래스 없이 함수 호출로 연결 | 확장성은 단계 사이의 데이터 형식(`LogLine`, `CollectedScenario`, `CollectedFlow`)과 정의의 분리에서 나옴. 새 단계는 같은 형식을 주고받는 제너레이터로 끼워 넣을 수 있고, 단계마다 입출력 타입이 달라 공통 클래스로 감싸도 순서를 자유롭게 바꿀 수 없음. 단계 구성을 코드 수정 없이 바꿔야 하면 다시 검토 |
 | 실시간 로그를 받는 방식을 `file`, `queue`, `queue-file` 중에서 고르게 하고 기본은 `file` | 분석이 느려도 logcat이 막히지 않아야 함. `file`은 스레드 없이 원본을 남기고, 분석이 밀려도 메모리를 쓰지 않음 |
+| 구간의 상태와 로그를 받는 방식을 문자열이 아닌 `StrEnum`으로 선언 | 가능한 값이 한 곳에 모이고, 이름을 잘못 쓰면 바로 오류가 남. JSON과 설정 파일에서는 문자열 그대로 읽고 씀 |
 | 실시간 `Flow`는 `wait_seconds`까지 기다린 뒤 확정 | 단계가 몇 번 일어날지 모르므로, 빨리 확정하면 나머지를 놓쳐 틀린 값이 나옴 |
 | 기본 계산은 `CollectedScenario`에, metric 정의는 밖에 둠 | 자기 데이터만 쓰는 계산은 재사용하고, 특정 시나리오의 지식은 공통 클래스에 넣지 않음 |
 | 단계를 하나의 긴 구간이 아닌 `Flow`로 연결 | 비동기 단계는 서로 겹치고 ID도 달라질 수 있음 |
