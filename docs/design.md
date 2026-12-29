@@ -16,7 +16,7 @@ logcat 로그에서 시나리오별 성능과 이벤트 정보를 추출해 JSON
 | R6 | 진행 중에 start가 다시 들어와도 틀린 값을 내지 않는다 | `key`로 분리. 불가능하면 `Scenario.ends_in_order`에 따라 `ambiguous`로 처리하거나 순서대로 짝지음 |
 | R7 | start가 같은 시나리오들이 각자 수집하고 별도의 결과를 낸다 | 시나리오별로 독립된 구간 |
 | R8 | 시나리오와 metric을 분리한다 | 수집 정의와 별도인 metric 정의 + `measure(metric 정의)` |
-| R9 | 촬영 → 후처리 → 저장처럼 비동기로 이어지는 단계를 연결한다. ID가 다르거나 없는 경우도 표현할 수 있다 | `Flow` + `Link(match=조건 함수들)` |
+| R9 | 촬영 → 후처리 → 저장처럼 비동기로 이어지는 단계를 연결한다. ID가 다르거나 없는 경우도 표현할 수 있다 | `ScenarioLink` + `LinkRule(match=조건 함수들)` |
 | R10 | 중간 로그들을 하나의 데이터로 묶고 다른 곳에서 재사용한다 | `EventGroup` |
 | R11 | 출력 형태가 여러 가지일 수 있다 | 수집 결과와 metric 값만 입력받는 출력 함수 |
 | R12 | 시나리오 확장과 유지보수가 쉬워야 한다 | 정의와 엔진 분리, 새 시나리오는 정의만 추가 |
@@ -29,8 +29,8 @@ flowchart LR
     saved[저장된 로그 파일] --> parse["logcat.py<br/>parse"]
     device[기기의 logcat] --> adb["adb.py<br/>open_logcat"] --> parse
     parse --> watch["live.py<br/>watch"]
-    watch -->|CollectedScenario, CollectedFlow| measure
-    collection["scenarios/*.py<br/>Scenario, EventGroup, Flow 정의"] -.-> watch
+    watch -->|CollectedScenario, CollectedScenarioLink| measure
+    collection["scenarios/*.py<br/>Scenario, EventGroup, ScenarioLink 정의"] -.-> watch
     metrics["metrics/*.py<br/>metric 정의"] -.-> measure
     measure -->|수집 결과 + metric 값| outputs["outputs.py"]
     outputs --> result[JSONL / 엑셀 / 대시보드]
@@ -45,9 +45,9 @@ flowchart LR
 | `EventGroup` | 여러 줄을 의미 있는 데이터 하나로 조립 |
 | `CollectedEventGroup` | `EventGroup`대로 묶인 event들과 그것으로 조립한 데이터 |
 | `Scenario` | 한 단계의 시작부터 끝까지 수집 |
-| `Flow` | 비동기 단계들을 `Link` 조건으로 연결 |
+| `ScenarioLink` | 비동기로 동작하는 여러 시나리오를 `LinkRule` 조건으로 연결 |
 | `CollectedScenario` | 시나리오가 한 번 실행되어 실제로 수집된 결과. 자기 데이터로 계산하는 메서드를 가짐 |
-| `CollectedFlow` | 연결된 `CollectedScenario`들을 묶은 결과 |
+| `CollectedScenarioLink` | 연결된 `CollectedScenario`들을 묶은 결과 |
 | metric 정의 | 어떤 metric을 어떤 값으로 계산할지 지정 |
 
 ```
@@ -56,9 +56,9 @@ android_log_bench/
   config.py            # 설정 파일 읽기와 검사
   adb.py               # adb logcat 실행, 실시간 로그 줄 공급
   logcat.py            # 텍스트 → LogLine
-  model.py             # Pattern, EventGroup, Scenario, Flow, CollectedEventGroup, CollectedScenario, CollectedFlow 등
+  model.py             # Pattern, EventGroup, Scenario, ScenarioLink, CollectedEventGroup, CollectedScenario, CollectedScenarioLink 등
   engine.py            # LogLine + Scenario → CollectedScenario
-  flow.py              # CollectedScenario + Flow → CollectedFlow
+  link.py              # CollectedScenario + ScenarioLink → CollectedScenarioLink
   live.py              # 로그를 읽으며 수집과 연결을 실행
   outputs.py           # 결과 → JSONL 등
   scenarios/camera.py  # 카메라 수집 정의
@@ -71,7 +71,7 @@ android_log_bench/
 
 ```python
 # 파이프라인의 뼈대
-for collected in watch(parse(raw_lines), SCENARIOS, FLOWS):
+for collected in watch(parse(raw_lines), SCENARIOS, SCENARIO_LINKS):
     print(to_jsonl(collected, collected.measure(metrics_for(collected))))
 ```
 
@@ -88,17 +88,17 @@ for collected in watch(parse(raw_lines), SCENARIOS, FLOWS):
 | `capture done req=7` | 구간 7을 닫음 | 8 | 촬영 7 |
 | `capture done req=8` | 구간 8을 닫음 | 없음 | 촬영 8 |
 
-상태를 가지는 곳은 두 곳뿐입니다. `Engine`은 로그를 모아 `CollectedScenario`를 만들고, `LiveJoin`은 `CollectedScenario`를 모아 `CollectedFlow`를 만듭니다. 나머지 단계는 받은 것을 바꿔서 넘기기만 합니다.
+상태를 가지는 곳은 두 곳뿐입니다. `Engine`은 로그를 모아 `CollectedScenario`를 만들고, `LiveLinker`는 `CollectedScenario`를 모아 `CollectedScenarioLink`를 만듭니다. 나머지 단계는 받은 것을 바꿔서 넘기기만 합니다.
 
 #### 결과에 접근할 수 있는 시점
 
-해당 시나리오의 데이터가 다 모여야 결과가 나옵니다. `CollectedFlow`는 [확정 기준](#flow를-확정하는-기준)에 따라 다릅니다.
+해당 시나리오의 데이터가 다 모여야 결과가 나옵니다. `CollectedScenarioLink`는 [확정 기준](#scenariolink를-확정하는-기준)에 따라 다릅니다.
 
 | 결과 | 나오는 시점 |
 |---|---|
 | `CollectedScenario`와 그 metric | 구간이 끝나는 즉시. 실패는 `timeout_seconds`가 지난 뒤 |
-| `CollectedFlow`와 그 metric (`wait`) | `root`의 start로부터 `wait_seconds`가 지난 뒤 |
-| `CollectedFlow`와 그 metric (`event`) | 종료 이벤트가 찍힐 때 |
+| `CollectedScenarioLink`와 그 metric (`wait`) | `root`의 start로부터 `wait_seconds`가 지난 뒤 |
+| `CollectedScenarioLink`와 그 metric (`event`) | 종료 이벤트가 찍힐 때 |
 | 진행 중인 구간의 중간 값 | 접근할 수 없음 |
 
 로그가 끝나면 남은 결과를 모두 내보냅니다.
@@ -109,31 +109,31 @@ for collected in watch(parse(raw_lines), SCENARIOS, FLOWS):
 |---|---|
 | 새 시나리오나 단계 | `scenarios/`에 정의 추가 |
 | 로그 문구 변경 | 해당 `Pattern` |
-| 새 연결 조건 | `flow.py`에 조건 함수 추가, 한 번만 쓰면 정의 안에 직접 작성 |
+| 새 연결 조건 | `link.py`에 조건 함수 추가, 한 번만 쓰면 정의 안에 직접 작성 |
 | 새 metric | `metrics/`에 정의 추가. 필요한 로그를 아직 수집하지 않으면 시나리오에도 추가 |
 | 여러 시나리오에 쓰는 새 기본 계산 | `CollectedScenario`에 메서드 추가 |
 | 새 출력 형태 | `outputs.py`에 함수 추가 |
 | logcat 포맷 변경 | `logcat.py` |
 | 실시간 로그를 받는 방식 선택 | `android_log_bench.toml` |
-| `Flow`를 확정하는 기준 선택 | `android_log_bench.toml` |
-| 종료 이벤트의 로그 문구 | 해당 `Flow.closed_by` |
+| `ScenarioLink`를 확정하는 기준 선택 | `android_log_bench.toml` |
+| 종료 이벤트의 로그 문구 | 해당 `ScenarioLink.closed_by` |
 | 새로운 받는 방식 추가나 `adb` 옵션 변경 | `adb.py` |
 | 실행할 시나리오나 metric 묶음 변경 | `cli.py` |
 
 ## 3. 클래스 다이어그램
 
-위쪽은 사람이 작성하는 **정의**이고, `Collected`가 붙은 클래스와 `Event`는 실행할 때 만들어지는 **결과**입니다. 정의마다 대응하는 결과가 있습니다.
+위쪽은 사람이 작성하는 **정의**이고, `Collected`가 붙은 클래스와 `Event`는 실행할 때 만들어지는 **결과**입니다. 정의마다 대응하는 결과가 있습니다. `CollectedX`는 정의 `X`대로 모은 결과이고, `Event`는 그 결과를 이루는 로그 한 줄이라 `Collected`를 붙이지 않습니다.
 
 | 정의 | 결과 | 결과가 생기는 단위 |
 |---|---|---|
 | `Pattern` | `Event` | 일치한 로그 한 줄 |
 | `EventGroup` | `CollectedEventGroup` | `split_by` 값마다 (예: 프레임) |
 | `Scenario` | `CollectedScenario` | 구간마다 |
-| `Flow` | `CollectedFlow` | `root`마다 |
+| `ScenarioLink` | `CollectedScenarioLink` | `root`마다 |
 
 ```text
-정의:  Flow ┄(이름)┄> Scenario ⊃ EventGroup ⊃ Pattern
-결과:  CollectedFlow ⊃ CollectedScenario ⊃ CollectedEventGroup ⊃ Event
+정의:  ScenarioLink ┄(이름)┄> Scenario ⊃ EventGroup ⊃ Pattern
+결과:  CollectedScenarioLink ⊃ CollectedScenario ⊃ CollectedEventGroup ⊃ Event
 ```
 
 ```mermaid
@@ -161,15 +161,15 @@ classDiagram
         +bool ends_in_order
         +all_mid_events() dict
     }
-    class Link {
+    class LinkRule {
         +str source
         +str destination
         +tuple match
     }
-    class Flow {
+    class ScenarioLink {
         +str name
         +str root
-        +tuple links
+        +tuple rules
         +Callable when
         +float wait_seconds
         +Pattern closed_by
@@ -214,8 +214,8 @@ classDiagram
         INCOMPLETE
         AMBIGUOUS
     }
-    class CollectedFlow {
-        +str flow
+    class CollectedScenarioLink {
+        +str scenario_link
         +dict stages
         +list missing
         +unfinished_stages() dict
@@ -225,16 +225,16 @@ classDiagram
     Scenario *-- "1..*" Pattern : start, end, mid_events
     Scenario o-- "0..*" EventGroup : 재사용
     EventGroup *-- "1..*" Pattern : mid_events
-    Flow *-- "1..*" Link
-    Link ..> Scenario : 이름으로 참조
+    ScenarioLink *-- "1..*" LinkRule
+    LinkRule ..> Scenario : 이름으로 참조
     CollectedScenario --> IntervalStatus : status
     CollectedScenario *-- "1..*" Event
     CollectedScenario *-- "0..*" CollectedEventGroup : groups
     CollectedEventGroup o-- "1..*" Event : 같은 객체를 참조
-    CollectedFlow o-- "1..*" CollectedScenario : 단계별 참조
+    CollectedScenarioLink o-- "1..*" CollectedScenario : 단계별 참조
     EventGroup ..> CollectedEventGroup : Engine
     Scenario ..> CollectedScenario : Engine
-    Flow ..> CollectedFlow : LiveJoin
+    ScenarioLink ..> CollectedScenarioLink : LiveLinker
     LogLine ..> Event : Pattern 일치 시
 ```
 
@@ -290,7 +290,7 @@ class Scenario:
 
 
 @dataclass(frozen=True)
-class Link:
+class LinkRule:
     source: str
     destination: str
     # (source, destination)을 받는 조건, 모두 참이면 연결
@@ -298,19 +298,19 @@ class Link:
 
 
 @dataclass(frozen=True)
-class Flow:
+class ScenarioLink:
     name: str
     root: str
-    links: tuple[Link, ...]  # 앞 단계부터 순서대로 선언
-    when: Callable[["CollectedFlow"], bool] | None = None
-    wait_seconds: float = 60.0  # FlowConfirm.WAIT: root의 start부터 이 시간이 지나면 확정
-    closed_by: Pattern | None = None  # FlowConfirm.EVENT: 이 로그가 찍히면 모두 확정. 없으면 로그가 끝날 때
+    rules: tuple[LinkRule, ...]  # 앞 단계부터 순서대로 선언
+    when: Callable[["CollectedScenarioLink"], bool] | None = None
+    wait_seconds: float = 60.0  # LinkConfirm.WAIT: root의 start부터 이 시간이 지나면 확정
+    closed_by: Pattern | None = None  # LinkConfirm.EVENT: 이 로그가 찍히면 모두 확정. 없으면 로그가 끝날 때
 
     def scenario_names(self):
-        return {self.root, *(link.destination for link in self.links)}
+        return {self.root, *(rule.destination for rule in self.rules)}
 
 
-class FlowConfirm(StrEnum):
+class LinkConfirm(StrEnum):
     WAIT = "wait"
     EVENT = "event"
 
@@ -385,8 +385,8 @@ class CollectedScenario:
 
 
 @dataclass
-class CollectedFlow:
-    flow: str
+class CollectedScenarioLink:
+    scenario_link: str
     stages: dict[str, list[CollectedScenario]]
     missing: list[str]
 
@@ -586,7 +586,7 @@ def collect_group(group, events):
 | 무엇을 수집할까 | `Scenario` |
 | 어떤 값이 수집됐나 | `CollectedScenario` |
 | 어떤 metric을 어떤 값으로 계산할까 | metric 정의 (`metrics/*.py`) |
-| 실제 계산 | `CollectedScenario`와 `CollectedFlow`의 메서드 |
+| 실제 계산 | `CollectedScenario`와 `CollectedScenarioLink`의 메서드 |
 
 - **기본 계산(`elapsed_ms`, `value`, `count`):** 어느 시나리오에나 쓸 수 있으므로 `CollectedScenario`의 메서드로 둡니다. 필요한 로그가 없으면 `elapsed_ms`와 `value`는 `None`, `count`는 0을 반환합니다.
 - **특정 시나리오의 metric(`hdr_merge_to_end_ms` 등):** metric 정의에 둡니다. 공통 클래스에 넣으면 무관한 시나리오에도 생기고, metric을 추가할 때마다 공통 클래스를 고쳐야 합니다.
@@ -594,7 +594,7 @@ def collect_group(group, events):
 
 ### 4.5 단계 연결
 
-`Link`는 `source`와 `destination`의 `CollectedScenario` 한 쌍을 받아 참/거짓을 돌려주는 조건들을 갖고, **모두 참이면** 연결합니다. 엔진은 ID나 시간의 의미를 알지 못하므로 새 연결 방식은 조건 함수만 추가하면 됩니다.
+`LinkRule`은 `source`와 `destination`의 `CollectedScenario` 한 쌍을 받아 참/거짓을 돌려주는 조건들을 갖고, **모두 참이면** 연결합니다. 엔진은 ID나 시간의 의미를 알지 못하므로 새 연결 방식은 조건 함수만 추가하면 됩니다.
 
 | 연결 상황 | `match` |
 |---|---|
@@ -604,11 +604,11 @@ def collect_group(group, events):
 | ID 없이 시간으로 추정 | `(starts_within(0.5),)` |
 | 그 밖의 조건 | `(lambda source, destination: ...,)` |
 
-단계마다 ID가 달라도 **두 ID를 잇는 단서**가 로그 어딘가에 있으면 연결할 수 있습니다. 구체적인 방법은 아래 [연결 단서의 위치](#연결-단서의-위치)에 있습니다. 한 단계에서 여러 단계로 갈라지거나, 여러 `Link`가 같은 `destination`으로 모여도 됩니다.
+단계마다 ID가 달라도 **두 ID를 잇는 단서**가 로그 어딘가에 있으면 연결할 수 있습니다. 구체적인 방법은 아래 [연결 단서의 위치](#연결-단서의-위치)에 있습니다. 한 단계에서 여러 단계로 갈라지거나, 여러 `LinkRule`이 같은 `destination`으로 모여도 됩니다.
 
 ```python
-# flow.py
-from .model import CollectedFlow
+# link.py
+from .model import CollectedScenarioLink
 
 
 def field_values(collected, field_name):
@@ -633,29 +633,29 @@ def starts_within(seconds):
     return lambda source, destination: 0 <= destination.start.timestamp - source.start.timestamp <= seconds
 
 
-def is_linked(link, source, destination):
-    return all(condition(source, destination) for condition in link.match)
+def is_linked(rule, source, destination):
+    return all(condition(source, destination) for condition in rule.match)
 
 
-def connect_stages(flow, root, collected_by_scenario):
-    stages = {flow.root: [root]}
+def connect_stages(scenario_link, root, collected_by_scenario):
+    stages = {scenario_link.root: [root]}
     # shortcut: 모든 후보를 비교함, 로그가 커져 느려지면 시간순 정렬로 후보를 줄임
-    for link in flow.links:
-        linked = stages.setdefault(link.destination, [])
+    for rule in scenario_link.rules:
+        linked = stages.setdefault(rule.destination, [])
         linked += [
-            candidate for candidate in collected_by_scenario[link.destination]
+            candidate for candidate in collected_by_scenario[rule.destination]
             if candidate not in linked
-            and any(is_linked(link, source, candidate) for source in stages[link.source])
+            and any(is_linked(rule, source, candidate) for source in stages[rule.source])
         ]
     missing = [stage_name for stage_name, stage in stages.items() if not stage]
-    collected_flow = CollectedFlow(flow.name, stages, missing)
-    return None if flow.when and not flow.when(collected_flow) else collected_flow
+    collected_link = CollectedScenarioLink(scenario_link.name, stages, missing)
+    return None if scenario_link.when and not scenario_link.when(collected_link) else collected_link
 
 ```
 
 #### 연결 과정
 
-뒤 단계의 결과가 아직 나오지 않았을 수 있으므로, `LiveJoin`은 `CollectedScenario`를 모아 두었다가 [확정 기준](#flow를-확정하는-기준)에 이르면 `connect_stages`로 연결합니다. 다음 가상 로그로 과정을 따라가 봅니다. 시나리오 `upload`, `file_to_job`, `convert`는 아래 [연결 단서의 위치](#연결-단서의-위치)의 예시와 같습니다.
+뒤 단계의 결과가 아직 나오지 않았을 수 있으므로, `LiveLinker`는 `CollectedScenario`를 모아 두었다가 [확정 기준](#scenariolink를-확정하는-기준)에 이르면 `connect_stages`로 연결합니다. 다음 가상 로그로 과정을 따라가 봅니다. 시나리오 `upload`, `file_to_job`, `convert`는 아래 [연결 단서의 위치](#연결-단서의-위치)의 예시와 같습니다.
 
 ```text
 1.000  1  1 I Uploader: upload begin file=1
@@ -677,21 +677,21 @@ def connect_stages(flow, root, collected_by_scenario):
 
 "가진 ID"는 `field_values()`가 start, end, 중간 event(`EventGroup` 포함)에서 모은 값의 집합입니다. 그래서 단서가 구간의 어느 줄에 있든 연결 방법은 같습니다.
 
-**2단계: `CollectedScenario` → `CollectedFlow` (`connect_stages`).** `root`의 `CollectedScenario`마다 `CollectedFlow`를 하나 만들고 `links`를 선언 순서대로 처리합니다.
+**2단계: `CollectedScenario` → `CollectedScenarioLink` (`connect_stages`).** `root`의 `CollectedScenario`마다 `CollectedScenarioLink`를 하나 만들고 `rules`를 선언 순서대로 처리합니다.
 
 ```python
-Flow("example", root="upload", links=(
-    Link("upload", "file_to_job", match=(same_id("file_id"), starts_within(10))),
-    Link("file_to_job", "convert", match=(same_id("job_id"), starts_within(10))),
+ScenarioLink("example", root="upload", rules=(
+    LinkRule("upload", "file_to_job", match=(same_id("file_id"), starts_within(10))),
+    LinkRule("file_to_job", "convert", match=(same_id("job_id"), starts_within(10))),
 ))
 ```
 
 | 순서 | 비교 | `same_id` | `starts_within(10)` | 결과 |
 |---|---|---|---|---|
 | 시작 | - | - | - | `upload`를 담음 |
-| 첫 번째 `Link` | `upload` ↔ `file_to_job` | `{1}∩{1}` 있음 | 0.2초 | 연결 |
-| 두 번째 `Link` | `file_to_job` ↔ `convert` ① | `{11}∩{11}` 있음 | 0.2초 | 연결 |
-| 두 번째 `Link` | `file_to_job` ↔ `convert` ② | `{11}∩{12}` 없음 | - | 제외 |
+| 첫 번째 `LinkRule` | `upload` ↔ `file_to_job` | `{1}∩{1}` 있음 | 0.2초 | 연결 |
+| 두 번째 `LinkRule` | `file_to_job` ↔ `convert` ① | `{11}∩{11}` 있음 | 0.2초 | 연결 |
+| 두 번째 `LinkRule` | `file_to_job` ↔ `convert` ② | `{11}∩{12}` 없음 | - | 제외 |
 
 ```mermaid
 flowchart LR
@@ -700,7 +700,7 @@ flowchart LR
     file_to_job -.->|job_id 불일치| convert_second["convert ②<br/>job_id=12"]
 ```
 
-두 번째 `Link`는 **앞에서 연결된 `file_to_job`만** 출발점으로 삼습니다. `upload`와 `convert`에 공통 ID가 없어도 이어지는 이유입니다.
+두 번째 `LinkRule`은 **앞에서 연결된 `file_to_job`만** 출발점으로 삼습니다. `upload`와 `convert`에 공통 ID가 없어도 이어지는 이유입니다.
 
 #### 연결 조건
 
@@ -714,15 +714,15 @@ flowchart LR
 |---|---|
 | 맞는 후보가 여러 개 | 하나를 고르지 않고 모두 `stages`의 리스트에 담음 |
 | 맞는 후보가 없음 | 빈 리스트가 되고 `missing`에 기록. 그 단계를 거쳐야 하는 뒤 단계도 함께 빠짐 |
-| 연결된 단계 중 `ok`가 아닌 것이 있음 | 연결은 유지하고 `CollectedFlow.measure`는 빈 dict를 반환 |
+| 연결된 단계 중 `ok`가 아닌 것이 있음 | 연결은 유지하고 `CollectedScenarioLink.measure`는 빈 dict를 반환 |
 
 #### 연결 단서의 위치
 
-`model.py`, `engine.py`, `flow.py`는 특정 시나리오나 ID 이름을 알지 못합니다. 이름은 정의에서만 정하므로 아래 방법은 어떤 단계 사이에도 쓸 수 있습니다.
+`model.py`, `engine.py`, `link.py`는 특정 시나리오나 ID 이름을 알지 못합니다. 이름은 정의에서만 정하므로 아래 방법은 어떤 단계 사이에도 쓸 수 있습니다.
 
 | 단서의 위치 | 표현 방법 |
 |---|---|
-| 두 ID를 잇는 **별도 로그** | 그 로그를 단일 로그 `Scenario`로 만들고 `Flow`의 중간 단계로 넣음 |
+| 두 ID를 잇는 **별도 로그** | 그 로그를 단일 로그 `Scenario`로 만들고 `ScenarioLink`의 중간 단계로 넣음 |
 | 다음 단계의 **start/end 로그 안** | 해당 정규식에서 두 ID를 모두 추출 |
 | 다음 단계의 **중간 로그 안** | 그 단계의 `mid_events`에 추가. 구간을 찾을 `key`도 같은 줄에 있어야 함 |
 | ID가 아닌 값 (파일명, 크기 등) | 값을 named group으로 추출해 `same_id`로 비교, 변환이 필요하면 조건 함수를 직접 작성 |
@@ -765,25 +765,25 @@ PUBLISH = Scenario(
     },
 )
 
-# 공통 뒷부분은 한 번만 정의하고, 시작 단계가 다른 Flow에서 재사용
-CONVERT_AND_PUBLISH_LINKS = (
-    Link("file_to_job", "convert", match=(same_id("job_id"), starts_within(10))),
-    Link("convert", "publish", match=(same_id("job_id"), starts_within(10))),
+# 공통 뒷부분은 한 번만 정의하고, 시작 단계가 다른 ScenarioLink에서 재사용
+CONVERT_AND_PUBLISH_RULES = (
+    LinkRule("file_to_job", "convert", match=(same_id("job_id"), starts_within(10))),
+    LinkRule("convert", "publish", match=(same_id("job_id"), starts_within(10))),
 )
-UPLOAD_FLOW = Flow(
-    "upload_flow",
+UPLOAD_LINK = ScenarioLink(
+    "upload_link",
     root="upload",
-    links=(
-        Link("upload", "file_to_job", match=(same_id("file_id"), starts_within(10))),
-        *CONVERT_AND_PUBLISH_LINKS,
+    rules=(
+        LinkRule("upload", "file_to_job", match=(same_id("file_id"), starts_within(10))),
+        *CONVERT_AND_PUBLISH_RULES,
     ),
 )
-DOWNLOAD_FLOW = Flow(
-    "download_flow",
+DOWNLOAD_LINK = ScenarioLink(
+    "download_link",
     root="download",
-    links=(
-        Link("download", "file_to_job", match=(same_id("file_id"), starts_within(10))),
-        *CONVERT_AND_PUBLISH_LINKS,
+    rules=(
+        LinkRule("download", "file_to_job", match=(same_id("file_id"), starts_within(10))),
+        *CONVERT_AND_PUBLISH_RULES,
     ),
 )
 ```
@@ -792,7 +792,7 @@ DOWNLOAD_FLOW = Flow(
 
 #### 연결을 정의할 때 주의할 점
 
-- **순서:** `links`는 앞 단계부터 적습니다. 아직 나오지 않은 단계를 `source`로 쓰면 `KeyError`가 발생합니다.
+- **순서:** `rules`는 앞 단계부터 적습니다. 아직 나오지 않은 단계를 `source`로 쓰면 `KeyError`가 발생합니다.
 - **`destination` 이름 오타:** 오류 없이 항상 `missing`이 됩니다. 연결할 `Scenario`를 `SCENARIOS`에서 빠뜨려도 마찬가지입니다.
 - **너무 넓은 단서:** 카메라 번호처럼 여러 작업이 공유하는 값만으로 연결하면 무관한 작업까지 모두 연결됩니다. 작업마다 고유한 값을 씁니다.
 
@@ -804,8 +804,8 @@ DOWNLOAD_FLOW = Flow(
 # scenarios/camera.py
 from dataclasses import dataclass
 
-from ..flow import same_id, starts_within
-from ..model import Flow, EventGroup, Link, Pattern, Scenario
+from ..link import same_id, starts_within
+from ..model import ScenarioLink, EventGroup, LinkRule, Pattern, Scenario
 
 
 @dataclass(frozen=True)
@@ -865,34 +865,34 @@ SAVE = Scenario(
 # 단일 로그 이벤트
 CAMERA_ERROR = Scenario("camera_error", Pattern(("CameraService",), r"error code=(?P<error_code>\d+)"))
 
-PHOTO_FLOW = Flow(
+PHOTO_LINK = ScenarioLink(
     "photo",
     root="capture",
-    links=(
-        Link("capture", "postprocess", match=(same_id("request_id"), starts_within(10))),
-        Link("postprocess", "save", match=(same_id("postprocess_id"), starts_within(30))),
+    rules=(
+        LinkRule("capture", "postprocess", match=(same_id("request_id"), starts_within(10))),
+        LinkRule("postprocess", "save", match=(same_id("postprocess_id"), starts_within(30))),
     ),
     closed_by=Pattern(("CameraService",), r"camera closed"),
 )
 
 SCENARIOS = [CAPTURE, CAPTURE_HDR, POSTPROCESS, SAVE, CAMERA_ERROR]
-FLOWS = [PHOTO_FLOW]
+SCENARIO_LINKS = [PHOTO_LINK]
 ```
 
 ```python
 # metrics/camera.py
-def shutter_to_saved_ms(collected_flow):
-    capture = collected_flow.stages["capture"][0]
-    saves = collected_flow.stages["save"]
+def shutter_to_saved_ms(collected_link):
+    capture = collected_link.stages["capture"][0]
+    saves = collected_link.stages["save"]
     if not saves:
         return None
     last_saved_timestamp = max(save.end.timestamp for save in saves)
     return round((last_saved_timestamp - capture.start.timestamp) * 1000, 3)
 
 
-def postprocess_ms_per_frame(collected_flow):  # capture에서 만든 ImageMetadata를 다른 단계의 계산에 재사용
-    postprocesses = collected_flow.stages["postprocess"]
-    frames = collected_flow.stages["capture"][0].groups["image_metadata"]
+def postprocess_ms_per_frame(collected_link):  # capture에서 만든 ImageMetadata를 다른 단계의 계산에 재사용
+    postprocesses = collected_link.stages["postprocess"]
+    frames = collected_link.stages["capture"][0].groups["image_metadata"]
     if not postprocesses or not frames:
         return None
     return round(postprocesses[0].elapsed_ms("start", "end") / len(frames), 3)
@@ -913,7 +913,7 @@ SCENARIO_METRICS = {
     "postprocess": TOTAL_TIME_METRICS,
     "save": TOTAL_TIME_METRICS,
 }
-FLOW_METRICS = {
+LINK_METRICS = {
     "photo": {
         "shutter_to_saved_ms": shutter_to_saved_ms,
         "postprocess_ms_per_frame": postprocess_ms_per_frame,
@@ -996,7 +996,7 @@ DETAILED_HDR_METRICS = {
 | 복잡해진 이유 | 둘 곳 |
 |---|---|
 | 여러 로그를 짝짓거나 타입을 변환하는 코드가 많음 | `EventGroup.build` |
-| 촬영과 저장처럼 여러 단계의 데이터가 필요함 | `FLOW_METRICS` |
+| 촬영과 저장처럼 여러 단계의 데이터가 필요함 | `LINK_METRICS` |
 | 평균이나 p95처럼 여러 수집 결과가 필요함 | 출력 단계의 집계 |
 | 여러 시나리오에서 같은 기본 계산을 반복함 | `CollectedScenario`의 메서드 |
 
@@ -1016,14 +1016,14 @@ def to_jsonl(collected, metrics):  # 한 건을 한 줄로 출력하므로 실�
     return json.dumps(asdict(collected) | {"metrics": metrics}, ensure_ascii=False)
 ```
 
-`cli.py`가 전체 단계를 잇습니다. 파일을 지정하면 저장된 로그로, 지정하지 않으면 `adb logcat`을 직접 실행해 실시간으로 처리합니다. 로그를 받는 방식([4.8](#로그를-받는-방식))과 `Flow`를 확정하는 기준([4.8](#flow를-확정하는-기준))은 설정 파일에서 고릅니다.
+`cli.py`가 전체 단계를 잇습니다. 파일을 지정하면 저장된 로그로, 지정하지 않으면 `adb logcat`을 직접 실행해 실시간으로 처리합니다. 로그를 받는 방식([4.8](#로그를-받는-방식))과 `ScenarioLink`를 확정하는 기준([4.8](#scenariolink를-확정하는-기준))은 설정 파일에서 고릅니다.
 
 설정 파일은 실행한 폴더의 `android_log_bench.toml`이며, 없으면 기본값을 씁니다.
 
 ```toml
 # android_log_bench.toml
 capture = "file"       # 실시간 로그를 받는 방식: file, queue, queue-file
-flow_confirm = "wait"  # Flow를 확정하는 기준: wait, event
+link_confirm = "wait"  # ScenarioLink를 확정하는 기준: wait, event
 ```
 
 ```python
@@ -1031,9 +1031,9 @@ flow_confirm = "wait"  # Flow를 확정하는 기준: wait, event
 import tomllib  # Python 3.11 이상
 
 from .adb import CaptureMode
-from .model import FlowConfirm
+from .model import LinkConfirm
 
-DEFAULTS = {"capture": CaptureMode.FILE, "flow_confirm": FlowConfirm.WAIT}
+DEFAULTS = {"capture": CaptureMode.FILE, "link_confirm": LinkConfirm.WAIT}
 
 
 def load_config(path):
@@ -1066,26 +1066,26 @@ from .adb import CaptureMode, open_logcat
 from .config import load_config
 from .live import watch
 from .logcat import parse
-from .metrics.camera import FLOW_METRICS, SCENARIO_METRICS
-from .model import CollectedFlow
+from .metrics.camera import LINK_METRICS, SCENARIO_METRICS
+from .model import CollectedScenarioLink
 from .outputs import to_jsonl
-from .scenarios.camera import FLOWS, SCENARIOS
+from .scenarios.camera import SCENARIO_LINKS, SCENARIOS
 
 CONFIG_PATH = "android_log_bench.toml"
 
 
 def metrics_for(collected):
-    if isinstance(collected, CollectedFlow):
-        return FLOW_METRICS.get(collected.flow, {})
+    if isinstance(collected, CollectedScenarioLink):
+        return LINK_METRICS.get(collected.scenario_link, {})
     return SCENARIO_METRICS.get(collected.scenario, {})
 
 
 def print_results(collected_results):
     for collected in collected_results:
         print(to_jsonl(collected, collected.measure(metrics_for(collected))), flush=True)
-        if isinstance(collected, CollectedFlow) and (unfinished := collected.unfinished_stages()):
+        if isinstance(collected, CollectedScenarioLink) and (unfinished := collected.unfinished_stages()):
             root = collected.stages[next(iter(collected.stages))][0]
-            print(f"끝나지 않음: {collected.flow} {root.start.fields} {unfinished}", file=sys.stderr)
+            print(f"끝나지 않음: {collected.scenario_link} {root.start.fields} {unfinished}", file=sys.stderr)
 
 
 def main(arguments=None):
@@ -1100,7 +1100,7 @@ def main(arguments=None):
     capture = CaptureMode(options.capture) if options.capture else config["capture"]
 
     def process_lines(raw_lines):
-        print_results(watch(parse(raw_lines, line_counts), SCENARIOS, FLOWS, config["flow_confirm"]))
+        print_results(watch(parse(raw_lines, line_counts), SCENARIOS, SCENARIO_LINKS, config["link_confirm"]))
 
     line_counts = Counter()
     is_disconnected = False
@@ -1137,7 +1137,7 @@ python -m android_log_bench.cli
 python -m android_log_bench.cli --capture queue
 ```
 
-결과는 표준 출력에, 끝나지 않은 `Flow`의 알림과 줄 수는 표준 오류에 쓰므로 결과 파일에 섞이지 않습니다. 처리한 줄이 하나도 없거나 실시간 처리 중 logcat이 끊기면 종료 코드 1을 반환합니다. Ctrl+C로 끝내는 것은 정상 종료입니다.
+결과는 표준 출력에, 끝나지 않은 `ScenarioLink`의 알림과 줄 수는 표준 오류에 쓰므로 결과 파일에 섞이지 않습니다. 처리한 줄이 하나도 없거나 실시간 처리 중 logcat이 끊기면 종료 코드 1을 반환합니다. Ctrl+C로 끝내는 것은 정상 종료입니다.
 
 ### 4.8 실시간 처리
 
@@ -1147,8 +1147,8 @@ python -m android_log_bench.cli --capture queue
 flowchart LR
     A["open_logcat<br/>또는 저장된 파일"] --> P[parse] --> E["Engine.feed"]
     E -->|CollectedScenario<br/>구간이 끝날 때마다| M[measure]
-    E --> J["LiveJoin"]
-    J -->|CollectedFlow<br/>확정 기준에 이를 때마다| M
+    E --> J["LiveLinker"]
+    J -->|CollectedScenarioLink<br/>확정 기준에 이를 때마다| M
     M --> O["to_jsonl"]
 ```
 
@@ -1159,68 +1159,68 @@ flowchart LR
 from collections import defaultdict
 
 from .engine import Engine
-from .flow import connect_stages
-from .model import FlowConfirm
+from .link import connect_stages
+from .model import LinkConfirm
 
 
-class LiveJoin:
-    def __init__(self, flow):
-        self.flow = flow
+class LiveLinker:
+    def __init__(self, scenario_link):
+        self.scenario_link = scenario_link
         self.waiting_roots = []  # 아직 확정하지 않은 root
         self.collected_by_scenario = defaultdict(list)
 
     def add(self, collected):
         self.collected_by_scenario[collected.scenario].append(collected)
-        if collected.scenario == self.flow.root:
+        if collected.scenario == self.scenario_link.root:
             self.waiting_roots.append(collected)
 
     def tick(self, current_timestamp):
         def is_expired(collected):
-            return current_timestamp - collected.start.timestamp > self.flow.wait_seconds
+            return current_timestamp - collected.start.timestamp > self.scenario_link.wait_seconds
 
-        confirmed_flows = self.confirm([root for root in self.waiting_roots if is_expired(root)])
+        confirmed_links = self.confirm([root for root in self.waiting_roots if is_expired(root)])
         self.waiting_roots = [root for root in self.waiting_roots if not is_expired(root)]
         # 남은 root보다 먼저 시작한 결과는 버림
         for scenario_name, collected_scenarios in self.collected_by_scenario.items():
             self.collected_by_scenario[scenario_name] = [
                 collected for collected in collected_scenarios if not is_expired(collected)
             ]
-        return confirmed_flows
+        return confirmed_links
 
     def close(self):
-        confirmed_flows = self.confirm(self.waiting_roots)
+        confirmed_links = self.confirm(self.waiting_roots)
         self.waiting_roots = []
         self.collected_by_scenario.clear()
-        return confirmed_flows
+        return confirmed_links
 
     def confirm(self, roots):
-        connected_flows = [connect_stages(self.flow, root, self.collected_by_scenario) for root in roots]
-        return [collected_flow for collected_flow in connected_flows if collected_flow]
+        connected_links = [connect_stages(self.scenario_link, root, self.collected_by_scenario) for root in roots]
+        return [collected_link for collected_link in connected_links if collected_link]
 
 
-def watch(log_lines, scenarios, flows, confirm_by=FlowConfirm.WAIT, match_tags=False):
+def watch(log_lines, scenarios, scenario_links, confirm_by=LinkConfirm.WAIT, match_tags=False):
     engine = Engine(scenarios, match_tags)
-    live_joins = [LiveJoin(flow) for flow in flows]
+    live_linkers = [LiveLinker(scenario_link) for scenario_link in scenario_links]
 
-    def add_to_joins(collected_scenarios):
+    def add_to_linkers(collected_scenarios):
         for collected in collected_scenarios:
-            for live_join in live_joins:
-                live_join.add(collected)
+            for live_linker in live_linkers:
+                live_linker.add(collected)
             yield collected
 
     for log_line in log_lines:
-        yield from add_to_joins(engine.feed(log_line))
-        for live_join in live_joins:
-            flow = live_join.flow
-            if confirm_by is FlowConfirm.WAIT:
-                yield from live_join.tick(log_line.timestamp)
-            elif flow.closed_by and engine.search(flow.closed_by, log_line) is not None:
+        yield from add_to_linkers(engine.feed(log_line))
+        for live_linker in live_linkers:
+            scenario_link = live_linker.scenario_link
+            if confirm_by is LinkConfirm.WAIT:
+                yield from live_linker.tick(log_line.timestamp)
+            elif scenario_link.closed_by and engine.search(scenario_link.closed_by, log_line) is not None:
                 # 진행 중인 구간도 incomplete로 꺼내야 끝나지 않은 단계로 알릴 수 있음
-                yield from add_to_joins(engine.close(flow.scenario_names()))
-                yield from live_join.close()
-    yield from add_to_joins(engine.close())
-    for live_join in live_joins:
-        yield from live_join.close()
+                yield from add_to_linkers(engine.close(scenario_link.scenario_names()))
+                yield from live_linker.close()
+    yield from add_to_linkers(engine.close())
+    for live_linker in live_linkers:
+        yield from live_linker.close()
 ```
 
 #### 로그를 받는 방식
@@ -1322,14 +1322,14 @@ def read_from_queue(lines):
 - **자동 재연결 없음:** 끊긴 사이의 로그가 빠져 구간이 잘못 짝지어질 수 있으므로 다시 연결하지 않습니다.
 - **한계:** 버퍼는 일시적인 지연만 흡수합니다. 평균 분석 속도가 로그 유입 속도보다 느리면 어느 방식이든 결과가 계속 늦어집니다.
 
-#### Flow를 확정하는 기준
+#### ScenarioLink를 확정하는 기준
 
-설정 파일의 `flow_confirm`으로 고릅니다.
+설정 파일의 `link_confirm`으로 고릅니다.
 
-| `flow_confirm` | 확정하는 시점 | 적합한 경우 |
+| `link_confirm` | 확정하는 시점 | 적합한 경우 |
 |---|---|---|
 | `wait` (기본) | `root`마다 `wait_seconds`가 지났을 때 | 촬영마다 결과를 이어서 보고 싶을 때 |
-| `event` | `Flow.closed_by` 로그가 찍혔을 때 한꺼번에 | 카메라를 닫을 때 끝나지 않은 촬영을 확인하고 싶을 때 |
+| `event` | `ScenarioLink.closed_by` 로그가 찍혔을 때 한꺼번에 | 카메라를 닫을 때 끝나지 않은 촬영을 확인하고 싶을 때 |
 
 어느 기준이든 끝나지 않은 단계가 있으면 표준 오류로 알리고, 결과에도 `missing`과 `status`로 남깁니다. 다음은 촬영 8의 셔터만 찍히고 카메라가 닫힌 경우입니다.
 
@@ -1343,7 +1343,7 @@ def read_from_queue(lines):
 
 #### `wait_seconds` 정하기
 
-`flow_confirm`이 `wait`일 때만 씁니다. 로그를 읽는 도중에는 다음 단계의 로그가 아직 안 온 것인지, 영영 안 올 것인지 알 수 없습니다. 한 단계가 몇 번 일어나는지도 모르므로, 단계가 모두 채워져도 바로 확정하지 않고 `wait_seconds`까지 기다립니다.
+`link_confirm`이 `wait`일 때만 씁니다. 로그를 읽는 도중에는 다음 단계의 로그가 아직 안 온 것인지, 영영 안 올 것인지 알 수 없습니다. 한 단계가 몇 번 일어나는지도 모르므로, 단계가 모두 채워져도 바로 확정하지 않고 `wait_seconds`까지 기다립니다.
 
 - `wait_seconds`는 `root`의 start부터 **마지막 단계가 끝날 때까지** 걸리는 시간보다 길어야 합니다. 짧으면 늦게 끝난 단계가 `missing`이 되거나 빠집니다.
 - 실패한 단계도 `timeout`으로 연결하려면 그 단계의 `timeout_seconds`까지 포함해야 합니다.
@@ -1382,7 +1382,7 @@ def read_from_queue(lines):
 | `postprocess` | ppp 31, req 7 | `ok` | `total_ms=400` |
 | `save` | ppp 31 | `ok` | `total_ms=80` |
 
-| `CollectedFlow` | 빠진 단계 | metric |
+| `CollectedScenarioLink` | 빠진 단계 | metric |
 |---|---|---|
 | `photo` (req 7) | 없음 | `shutter_to_saved_ms=700`, `postprocess_ms_per_frame=200` |
 | `photo` (req 8) | `postprocess`, `save` | 모두 `None` |
@@ -1425,7 +1425,7 @@ sequenceDiagram
 
 ### 5.2 비동기 단계 연결
 
-`Flow`는 확정 기준에 이른 뒤 `CollectedScenario`끼리 연결하므로, 단계가 서로 겹치거나 촬영이 끝난 뒤에 진행되어도 됩니다.
+`ScenarioLink`는 확정 기준에 이른 뒤 `CollectedScenario`끼리 연결하므로, 단계가 서로 겹치거나 촬영이 끝난 뒤에 진행되어도 됩니다.
 
 ```mermaid
 sequenceDiagram
@@ -1433,7 +1433,7 @@ sequenceDiagram
     participant C as 촬영
     participant P as 후처리
     participant S as 저장
-    participant J as LiveJoin
+    participant J as LiveLinker
 
     U->>C: 셔터 (request_id=7)
     C-)P: 인계 (request_id=7, postprocess_id=31)
@@ -1444,7 +1444,7 @@ sequenceDiagram
     P->>J: postprocess CollectedScenario (request_id=7, postprocess_id=31)
     S->>J: save CollectedScenario (postprocess_id=31)
     J->>J: request_id로 연결, postprocess_id로 연결
-    Note over J: CollectedFlow(photo)
+    Note over J: CollectedScenarioLink(photo)
 ```
 
 ### 5.3 구간의 상태
@@ -1488,21 +1488,21 @@ stateDiagram-v2
 | 실패한 구간도 결과로 남김 | 실패가 빠지면 성능 통계가 실제보다 좋아 보임 |
 | 수집과 metric을 완전히 분리 | 수집 결과는 사실이고 metric은 해석이라 바뀌는 시점이 다름. 시나리오를 고치지 않고 metric을 추가하거나 다시 계산할 수 있음 |
 | 실시간 처리를 ReactiveX가 아닌 제너레이터로 구성 | 구간 구분과 연결 규칙은 어차피 직접 작성해야 하고, 로그의 시각만 기준으로 삼아 저장된 로그도 같은 코드로 처리함. 여러 기기의 로그를 합치거나 구독하는 화면이 여러 개가 되면 다시 검토 |
-| 파이프라인을 `Stage` 같은 공통 클래스 없이 함수 호출로 연결 | 확장성은 단계 사이의 데이터 형식(`LogLine`, `CollectedScenario`, `CollectedFlow`)과 정의의 분리에서 나옴. 새 단계는 같은 형식을 주고받는 제너레이터로 끼워 넣을 수 있고, 단계마다 입출력 타입이 달라 공통 클래스로 감싸도 순서를 자유롭게 바꿀 수 없음. 단계 구성을 코드 수정 없이 바꿔야 하면 다시 검토 |
+| 파이프라인을 `Stage` 같은 공통 클래스 없이 함수 호출로 연결 | 확장성은 단계 사이의 데이터 형식(`LogLine`, `CollectedScenario`, `CollectedScenarioLink`)과 정의의 분리에서 나옴. 새 단계는 같은 형식을 주고받는 제너레이터로 끼워 넣을 수 있고, 단계마다 입출력 타입이 달라 공통 클래스로 감싸도 순서를 자유롭게 바꿀 수 없음. 단계 구성을 코드 수정 없이 바꿔야 하면 다시 검토 |
 | 실시간 로그를 받는 방식을 `file`, `queue`, `queue-file` 중에서 고르게 하고 기본은 `file` | 분석이 느려도 logcat이 막히지 않아야 함. `file`은 스레드 없이 원본을 남기고, 분석이 밀려도 메모리를 쓰지 않음 |
 | 구간의 상태와 로그를 받는 방식을 문자열이 아닌 `StrEnum`으로 선언 | 가능한 값이 한 곳에 모이고, 이름을 잘못 쓰면 바로 오류가 남. JSON과 설정 파일에서는 문자열 그대로 읽고 씀 |
 | 저장된 로그와 실시간 로그를 `watch` 하나로 처리 | 저장된 로그에도 끝나지 않은 촬영이 있어 필요한 처리가 같음. 재분석 결과가 실시간 결과와 어긋나지 않음 |
-| `Flow`를 바로 확정하지 않고 `wait_seconds`나 종료 이벤트까지 기다림 | 단계가 몇 번 일어날지 모르므로, 빨리 확정하면 나머지를 놓쳐 틀린 값이 나옴 |
+| `ScenarioLink`를 바로 확정하지 않고 `wait_seconds`나 종료 이벤트까지 기다림 | 단계가 몇 번 일어날지 모르므로, 빨리 확정하면 나머지를 놓쳐 틀린 값이 나옴 |
 | 기본 계산은 `CollectedScenario`에, metric 정의는 밖에 둠 | 자기 데이터만 쓰는 계산은 재사용하고, 특정 시나리오의 지식은 공통 클래스에 넣지 않음 |
-| 단계를 하나의 긴 구간이 아닌 `Flow`로 연결 | 비동기 단계는 서로 겹치고 ID도 달라질 수 있음 |
-| `Link`의 조건을 고정 필드가 아닌 함수로 받음 | ID 이름, ID 개수, 시간 등 연결 방식이 늘어도 모델과 `connect_stages`를 고치지 않음 |
+| 단계를 하나의 긴 구간이 아닌 `ScenarioLink`로 연결 | 비동기 단계는 서로 겹치고 ID도 달라질 수 있음 |
+| `LinkRule`의 조건을 고정 필드가 아닌 함수로 받음 | ID 이름, ID 개수, 시간 등 연결 방식이 늘어도 모델과 `connect_stages`를 고치지 않음 |
 | `logcat_tags`를 기록만 하고 매칭에는 쓰지 않음 | 태그가 다른 유사 로그를 놓치지 않기 위함. 실제 로그로 검증한 뒤 `match_tags`로 켬 |
 | 다른 단계의 데이터를 복사하지 않고 참조 | 원본이 하나라서 값이 어긋나지 않음 |
 
 ### EventGroup과 Scenario의 선택 기준
 
 - **`EventGroup`:** 항상 구간 안에서 찍히고 구간의 `key`가 함께 찍히는 로그 묶음
-- **별도 `Scenario` + `Link`:** 구간이 끝난 뒤에도 찍히거나, 다른 ID만 있거나, 자체 소요 시간을 재야 하는 경우
+- **별도 `Scenario` + `LinkRule`:** 구간이 끝난 뒤에도 찍히거나, 다른 ID만 있거나, 자체 소요 시간을 재야 하는 경우
 
 ## 7. 알려진 한계
 
@@ -1516,11 +1516,11 @@ stateDiagram-v2
 - **예약된 이름:** `start`와 `end`는 중간 event 이름으로 쓸 수 없습니다.
 - **이름 불일치:** metric 정의는 시나리오와 중간 event를 이름으로 참조합니다. 시나리오 이름이 틀리면 metric이 비고, 중간 event 이름이 틀리면 `None`이나 0이 되며 오류는 나지 않습니다 ([4.6](#metric이-사용하는-이름)). 시나리오마다 실제 로그 조각으로 결과를 확인하는 테스트가 필요합니다.
 - **예외:** metric 함수의 예외는 해당 metric에만 기록되지만, `when`, `match`, `EventGroup.build`에서 예외가 나면 전체 실행이 멈춥니다.
-- **실시간에서 로그가 멈춘 경우:** 시간은 로그가 들어올 때만 흐릅니다. 로그가 끊기면 `timeout`과 `CollectedFlow`가 나오지 않으므로, 필요하면 타이머에서 `tick`을 호출해야 합니다.
-- **`wait`의 연결 범위:** `root`보다 먼저 시작한 단계는 확정 전에 버려집니다. 그런 단계가 있으면 `flow_confirm = "event"`를 사용합니다.
+- **실시간에서 로그가 멈춘 경우:** 시간은 로그가 들어올 때만 흐릅니다. 로그가 끊기면 `timeout`과 `CollectedScenarioLink`가 나오지 않으므로, 필요하면 타이머에서 `tick`을 호출해야 합니다.
+- **`wait`의 연결 범위:** `root`보다 먼저 시작한 단계는 확정 전에 버려집니다. 그런 단계가 있으면 `link_confirm = "event"`를 사용합니다.
 - **여러 카메라:** `closed_by`는 카메라를 구분하지 않습니다. 동시에 여러 카메라를 쓰면 하나만 닫혀도 모든 촬영이 확정됩니다.
 - **건너뛴 줄 수:** 실행이 끝날 때만 표시하므로, 실시간 처리 중에는 형식이 달라 결과가 비는 것을 바로 알 수 없습니다.
-- **실시간 강제 종료:** Ctrl+C 등으로 중단하면 진행 중이던 구간과 확정 전의 흐름은 출력되지 않습니다.
+- **실시간 강제 종료:** Ctrl+C 등으로 중단하면 진행 중이던 구간과 확정 전의 연결은 출력되지 않습니다.
 - **원본 로그 파일:** `file`과 `queue-file`의 원본은 자동으로 지우거나 나누지 않습니다. 디스크가 가득 차면 수집이 중단되고, 로그에 개인정보가 있으면 파일에도 남습니다.
 - **여러 기기:** `adb`에 기기를 지정하지 않으므로, 여러 대가 연결되어 있으면 환경 변수 `ANDROID_SERIAL`로 골라야 합니다.
 - **영역 추가:** `cli.py`가 카메라 정의를 직접 import하므로, 다른 영역을 추가하려면 영역별 정의를 합치거나 인자로 선택하도록 `cli.py`를 고쳐야 합니다.
