@@ -24,6 +24,7 @@ logcat 로그에서 시나리오별 성능과 이벤트 정보를 추출해 JSON
 | R14 | 시작이나 끝을 알리는 로그가 여러 종류일 수 있다 | `start_patterns`, `end_patterns`에 여러 개를 적음. 하나라도 일치하면 됨 |
 | R15 | 로그 여러 개가 차례로 찍혀야 시작이나 끝으로 판정할 수 있다 | `PatternSequence` |
 | R16 | start가 같고 end 중 하나만 찍히는 시나리오에서, 일어나지 않은 쪽은 결과에 없어야 한다 | `when` + 기준 시나리오 ([4.6](#start가-같고-end가-다른-시나리오)) |
+| R17 | 샷투샷처럼 이웃한 두 결과의 간격을 구한다 | `link_neighbors` ([4.6](#이웃한-결과-비교하기-샷투샷)) |
 
 ## 2. 전체 구조
 
@@ -125,6 +126,7 @@ for collected in watch(parse(raw_lines), SCENARIOS, STANDALONE_EVENTS, SCENARIO_
 | 실시간 로그를 받는 방식 선택 | `android_log_bench.toml` |
 | `ScenarioLink`를 확정하는 기준 선택 | `android_log_bench.toml` |
 | 종료 이벤트의 로그 문구 | 해당 `ScenarioLink.closed_by` |
+| 이웃한 결과끼리 비교 추가 | `cli.py`에서 `link_neighbors`로 감싸고 `LINK_METRICS`에 계산 추가 |
 | 새로운 받는 방식 추가나 `adb` 옵션 변경 | `adb.py` |
 | 실행할 시나리오나 metric 묶음 변경 | `cli.py` |
 
@@ -883,7 +885,7 @@ class CameraEntry(CollectedScenario):
 
 ```python
 # link.py
-from .model import CollectedScenarioLink
+from .model import CollectedScenarioLink, IntervalStatus
 
 
 def field_values(collected, field_name):
@@ -924,6 +926,16 @@ def connect_stages(scenario_link, root, collected_by_scenario):
     missing = [stage_name for stage_name, stage in stages_by_name.items() if not stage]
     collected_link = CollectedScenarioLink(scenario_link.name, stages_by_name, missing)
     return None if scenario_link.when and not scenario_link.when(collected_link) else collected_link
+
+
+def link_neighbors(name, scenario, collected_results):  # 받은 결과를 그대로 넘기면서, 이웃한 두 결과를 묶은 것을 끼워 넣음
+    previous = None
+    for collected in collected_results:
+        yield collected
+        if type(collected) is scenario and collected.status is IntervalStatus.OK:
+            if previous:
+                yield CollectedScenarioLink(name, {"previous": [previous], "current": [collected]}, missing=[])
+            previous = collected
 ```
 
 #### 연결 과정
@@ -1169,6 +1181,16 @@ def shutter_to_saved_ms(collected_link: CollectedScenarioLink):
     return round((last_saved_timestamp - capture.start.timestamp) * 1000, 3)
 
 
+def shot_to_shot_ms(collected_link: CollectedScenarioLink):  # 앞 촬영이 찍힌 때부터 다음 촬영이 찍힌 때까지
+    [previous], [current] = collected_link.stages["previous"], collected_link.stages["current"]
+    return current.elapsed_ms(previous.end, current.end)
+
+
+def idle_ms(collected_link: CollectedScenarioLink):  # 앞 촬영이 찍힌 뒤 사용자가 셔터를 누르기까지 기다린 시간
+    [previous], [current] = collected_link.stages["previous"], collected_link.stages["current"]
+    return max(0.0, current.elapsed_ms(previous.end, current.start))
+
+
 def postprocess_ms_per_frame(collected_link: CollectedScenarioLink):  # Capture에서 만든 ImageMetadata를 다른 단계의 계산에 재사용
     postprocesses = collected_link.stage(Postprocess)
     frames = collected_link.stage(Capture)[0].image_metadata
@@ -1193,6 +1215,7 @@ LINK_METRICS = {
         "shutter_to_saved_ms": shutter_to_saved_ms,
         "postprocess_ms_per_frame": postprocess_ms_per_frame,
     },
+    "shot_to_shot": {"shot_to_shot_ms": shot_to_shot_ms, "idle_ms": idle_ms},
 }
 ```
 
@@ -1396,6 +1419,31 @@ DETAILED_HDR_METRICS = {
 
 분기나 반복이 있는 함수에는 테스트를 하나씩 둡니다. `Capture(start=Event(...), end=Event(...))`처럼 객체를 직접 만들어 넣으면 로그 없이 테스트할 수 있습니다.
 
+#### 이웃한 결과 비교하기: 샷투샷
+
+샷투샷은 한 촬영이 찍힌 때부터 다음 촬영이 찍힌 때까지의 간격입니다. 독립된 시나리오가 아니라 **이웃한 두 촬영을 비교한 값**이므로, 촬영은 `Capture`로 한 건씩 수집하고 앞뒤를 묶어 계산합니다.
+
+metric은 결과를 한 건만 받아 앞 촬영을 볼 수 없습니다. 그래서 `watch`와 출력 사이에 `link_neighbors`([4.5](#45-단계-연결))를 두어, `ok`인 촬영이 나올 때마다 바로 앞의 `ok`인 촬영과 묶은 `CollectedScenarioLink`를 만듭니다. `ScenarioLink`와 달리 두 단계가 같은 시나리오이므로 단계 이름은 `previous`와 `current`입니다.
+
+```text
+촬영 7:  셔터 ──── 찍힘
+촬영 8:                    셔터 ──── 찍힘
+                  |<-idle->|
+                  |<-- shot_to_shot -->|
+```
+
+간격에는 사용자가 셔터를 누르지 않고 기다린 시간도 들어가므로 `idle_ms`를 함께 냅니다.
+
+| 상황 | `shot_to_shot_ms` | `idle_ms` |
+|---|---|---|
+| 앞 촬영이 찍히기 전에 셔터를 누름 | 400 | 0 |
+| 앞 촬영이 찍히고 0.1초 뒤에 누름 | 500 | 100 |
+| 앞 촬영이 찍히고 5초 뒤에 누름 | 5300 | 5000 |
+
+마지막은 느린 촬영이 아니라 사용자가 기다린 것입니다. 성능 통계에는 `idle_ms`가 작은 것만 쓰고, 기준값은 테스트 방식을 보고 출력 단계에서 정합니다.
+
+셔터와 찍힘 로그에 공통 ID가 없으면 `Capture`에서 `key`를 빼고 `ends_in_order = True`를 씁니다. 누른 순서대로 찍힌다고 가정하는 것이므로, 로그가 빠지면 이후 `idle_ms`가 틀어질 수 있습니다.
+
 ### 4.7 실행과 출력
 
 출력 함수는 `(수집 결과, metric 값)` 쌍만 알면 됩니다. 엑셀은 시나리오별 시트와 `image_metadata` 시트를 두고 `request_id`로 연결합니다. 평균이나 p95 같은 집계도 출력 단계나 대시보드에서 계산합니다.
@@ -1464,12 +1512,13 @@ from collections import Counter
 
 from .adb import CaptureMode, open_logcat
 from .config import load_config
+from .link import link_neighbors
 from .live import watch
 from .logcat import parse
 from .metrics.camera import LINK_METRICS, SCENARIO_METRICS
 from .model import CollectedScenarioLink
 from .outputs import to_jsonl
-from .scenarios.camera import SCENARIO_LINKS, SCENARIOS, STANDALONE_EVENTS
+from .scenarios.camera import SCENARIO_LINKS, SCENARIOS, STANDALONE_EVENTS, Capture
 
 CONFIG_PATH = "android_log_bench.toml"
 
@@ -1502,7 +1551,8 @@ def main(arguments=None):
 
     def process_lines(raw_lines):
         log_lines = parse(raw_lines, line_counts)
-        print_results(watch(log_lines, SCENARIOS, STANDALONE_EVENTS, SCENARIO_LINKS, config.link_confirm))
+        collected_results = watch(log_lines, SCENARIOS, STANDALONE_EVENTS, SCENARIO_LINKS, config.link_confirm)
+        print_results(link_neighbors("shot_to_shot", Capture, collected_results))
 
     line_counts = Counter()
     is_disconnected = False
@@ -1789,6 +1839,7 @@ def read_from_queue(lines):
 |---|---|---|
 | `photo` (req 7) | 없음 | `shutter_to_saved_ms=700`, `postprocess_ms_per_frame=200` |
 | `photo` (req 8) | `Postprocess`, `Save` | 모두 `None` |
+| `shot_to_shot` (req 7 → 8) | 없음 | `shot_to_shot_ms=100`, `idle_ms=0` |
 
 촬영 8은 `Capture`에만 있으므로 HDR이 아니거나 아직 분류되지 않은 촬영입니다. 빠진 단계는 실제 실패, 로그 유실, 패턴 불일치 중 하나이므로 원인을 따로 확인해야 합니다.
 
@@ -1892,6 +1943,7 @@ stateDiagram-v2
 | `PatternSequence`의 첫 단계가 반복되면 처음 것을 유지 | 사용자가 처음 누른 순간부터 기다린 시간을 재기 위함 |
 | start가 같은 시나리오 중 하나가 끝나도 나머지를 자동으로 버리지 않음 | 촬영 완료와 썸네일 표시처럼 모두 끝나야 정상인 경우와 구분할 수 없음. 하나만 일어나는 관계는 `when`으로 정의함 |
 | 구간이 없는 정보를 시나리오가 아닌 `StandaloneEvent`로 분리 | 온도나 에러는 시작해서 끝나는 일이 아니므로 `end`, `status`, `start_count`가 의미 없음. `end_patterns`를 필수로 만들어 실수로 빠뜨리면 오류가 나게 함. 연결은 `started_at`과 `log_events()`로 시나리오와 같이 다룸 |
+| 샷투샷을 시나리오가 아닌 이웃한 결과의 비교로 계산 | 구간 하나에 속한 값이 아니라 두 촬영 사이의 값임. 연결 결과와 같은 형식이라 metric과 출력을 그대로 재사용함 |
 | 실패한 구간도 결과로 남김 | 실패가 빠지면 성능 통계가 실제보다 좋아 보임 |
 | 시나리오마다 클래스를 만들고, 클래스를 정의로 객체를 수집 결과로 사용 | 이름을 문자열로 두 번 적지 않아 오타가 로그 없음으로 오해되지 않음. 이름은 시나리오가 정하고 공통 부분은 상속으로 재사용함. 대신 `MidEvent`에 Python의 descriptor가 필요함 |
 | 수집과 metric을 완전히 분리 | 수집 결과는 사실이고 metric은 해석이라 바뀌는 시점이 다름. 시나리오를 고치지 않고 metric을 추가하거나 다시 계산할 수 있음 |
@@ -1923,6 +1975,7 @@ stateDiagram-v2
 - **`PatternSequence`의 제한 시간:** 구간의 `timeout_seconds`도 start의 첫 단계부터 셉니다. start의 `within_seconds`가 더 길면 구간이 열리자마자 `timeout`이 될 수 있습니다.
 - **여러 종류의 start:** 시작점이 다르면 소요 시간의 의미도 다릅니다. 정규식에서 종류를 추출해 따로 집계해야 합니다.
 - **`Event`에 없는 정보:** 태그, 레벨, PID/TID는 결과에 남지 않고, "E 레벨 로그 전부"처럼 레벨로 수집할 수도 없습니다. 메시지 원문은 정규식에 `(?P<message>.*)`를 넣어 남길 수 있습니다. 필요해지면 `Event`에 `LogLine`을 담되, 출력이 커지고 원문의 개인정보가 결과에 포함됩니다.
+- **샷투샷 사이의 실패:** `ok`가 아닌 촬영은 건너뛰므로, 실패한 촬영의 앞뒤가 이웃으로 묶여 간격이 크게 나옵니다. 카메라를 껐다 켠 경우도 같습니다. 결과에 표시되지 않으므로 `idle_ms`와 그 사이의 실패한 `Capture`를 확인해야 합니다.
 - **집계:** 전체 촬영 수는 `Capture`로만 세야 합니다. 모든 시나리오를 합하면 중복 집계됩니다.
 - **ID가 없는 중간 event와 end:** `key`를 지정한 시나리오에서는 쓸 수 없습니다. 정규식에 `key`가 없으면 클래스를 만들 때 오류가 나고, 선택적으로 추출해 값이 비면 그 줄은 버려집니다.
 - **end 뒤에 도착한 중간 event:** 버려집니다. 필요하면 별도 시나리오 클래스로 만들어 연결합니다.
@@ -1961,5 +2014,6 @@ stateDiagram-v2
 10. **start와 end의 종류:** 시작과 끝을 알리는 로그가 각각 몇 종류인가? 한 번의 실행에서 하나만 찍히는가, 함께 찍히는가?
 11. **순서로 판정하는 로그:** 단계가 항상 같은 순서로 찍히는가? 첫 단계부터 마지막 단계까지 최대 얼마나 걸리는가? `within_seconds`를 정하는 기준입니다.
 12. **온도와 CPU 정보:** logcat에 찍히는가? 얼마나 자주 찍히는가? 찍히지 않으면 `dumpsys thermalservice`나 `top`을 주기적으로 실행하는 별도 수집이 필요하며, 이 설계에는 포함되지 않습니다.
+13. **샷투샷의 기준:** 샷이 찍혔다고 볼 로그는 무엇인가? 셔터와 그 로그에 공통 ID가 있는가? 항상 누른 순서대로 찍히는가?
 
 확인 방법: 촬영 1회의 로그에서 start에 찍힌 ID 값을 검색하고, 같은 줄에 나온 다른 ID로 다시 검색하는 과정을 파일 저장 로그까지 반복합니다. 끊기는 지점이 추정 로직이나 로그 추가가 필요한 곳입니다.
